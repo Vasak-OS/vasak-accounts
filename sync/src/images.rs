@@ -26,12 +26,12 @@
 //! nada de `192.168.*`, nada de enlaces locales ni de direcciones de máquina
 //! virtual. Ver [`is_allowed_ip`].
 //!
-//! Queda una rendija conocida: entre que se resuelve el nombre y que se abre la
-//! conexión, un servidor de nombres hostil puede contestar otra cosa (*DNS
-//! rebinding*). Cerrarla del todo pide atarse a la dirección ya resuelta al
-//! conectar, que con este cliente no se puede sin escribir el conector a mano.
-//! Se deja anotado: la ventana es de milisegundos y el ataque necesita que la
-//! persona apriete «mostrar imágenes» en ese momento, pero es una rendija.
+//! Y la dirección ya validada **se fija al conectar** (`resolve_to_addrs`), así
+//! que la conexión va a esa IP y no a una segunda resolución del nombre: eso
+//! cierra el *DNS rebinding* —un servidor de nombres hostil que, entre que se
+//! resuelve y que se conecta, contesta una dirección interna—. Sin el pin, el
+//! filtro y la conexión salían de dos resoluciones independientes. Ver
+//! [`get_pinned`].
 //!
 //! # Nada de SVG
 //!
