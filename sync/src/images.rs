@@ -26,12 +26,12 @@
 //! nada de `192.168.*`, nada de enlaces locales ni de direcciones de máquina
 //! virtual. Ver [`is_allowed_ip`].
 //!
-//! Queda una rendija conocida: entre que se resuelve el nombre y que se abre la
-//! conexión, un servidor de nombres hostil puede contestar otra cosa (*DNS
-//! rebinding*). Cerrarla del todo pide atarse a la dirección ya resuelta al
-//! conectar, que con este cliente no se puede sin escribir el conector a mano.
-//! Se deja anotado: la ventana es de milisegundos y el ataque necesita que la
-//! persona apriete «mostrar imágenes» en ese momento, pero es una rendija.
+//! Y la dirección ya validada **se fija al conectar** (`resolve_to_addrs`), así
+//! que la conexión va a esa IP y no a una segunda resolución del nombre: eso
+//! cierra el *DNS rebinding* —un servidor de nombres hostil que, entre que se
+//! resuelve y que se conecta, contesta una dirección interna—. Sin el pin, el
+//! filtro y la conexión salían de dos resoluciones independientes. Ver
+//! [`get_pinned`].
 //!
 //! # Nada de SVG
 //!
@@ -40,7 +40,7 @@
 //! eso es una propiedad del motor y no de lo que se está devolviendo. Acá se
 //! aceptan formatos de mapa de bits y nada más.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine;
@@ -221,21 +221,32 @@ pub async fn fetch(address: &str) -> Result<Image, String> {
     // impide que un correo haga que esta máquina se pida cosas a sí misma.
     let host = url.host_str().unwrap_or_default().to_string();
     let port = url.port_or_known_default().unwrap_or(443);
-    let resolved = tokio::net::lookup_host((host.as_str(), port))
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
-        .map_err(|e| format!("no se pudo resolver el nombre: {e}"))?;
+        .map_err(|e| format!("no se pudo resolver el nombre: {e}"))?
+        .collect();
 
-    let mut any_resolved = false;
-    for socket in resolved {
-        any_resolved = true;
+    for socket in &resolved {
         if !is_allowed_ip(socket.ip()) {
             return Err(UrlRejection::PrivateNetwork.to_string());
         }
     }
-    if !any_resolved {
+    if resolved.is_empty() {
         return Err(UrlRejection::NoHost.to_string());
     }
 
+    get_pinned(url, &host, &resolved).await
+}
+
+/// Hace el GET endurecido a `url` **fijando las IPs ya validadas** (`pinned`): el
+/// connect va a ellas y no vuelve a resolver el nombre, lo que cierra el
+/// DNS-rebinding/TOCTOU entre el filtro y la conexión; el certificado y el SNI
+/// siguen contra el host de la URL. No sigue redirecciones ni usa proxy, acota el
+/// plazo y capa el cuerpo.
+///
+/// Separada de la resolución y el veto para poder ejercer el camino HTTP contra un
+/// fake en loopback sin pasar por `is_allowed_ip`, igual que [`crate::wkd`].
+async fn get_pinned(url: url::Url, host: &str, pinned: &[SocketAddr]) -> Result<Image, String> {
     let client = reqwest::Client::builder()
         // **Sin seguir redirecciones.** Una redirección es la forma de esquivar
         // la comprobación de arriba: la dirección que se revisó es de internet y
@@ -244,6 +255,17 @@ pub async fn fetch(address: &str) -> Result<Image, String> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .user_agent(USER_AGENT)
+        // **Se fija la IP ya validada** y no se vuelve a resolver al conectar.
+        // Sin esto, reqwest resolvía el nombre por su cuenta para el GET: la
+        // dirección filtrada y la de la conexión salían de dos resoluciones
+        // independientes, y un DNS con TTL 0 bajo control del atacante podía
+        // contestar una IP interna (`169.254.169.254`, `127.0.0.1`) en la
+        // segunda. El certificado y el SNI siguen contra el host de la URL.
+        .resolve_to_addrs(host, pinned)
+        // Sin proxy: con `HTTP(S)_PROXY` heredado, reqwest tunelearía por un
+        // proxy que resuelve el host por su cuenta, salteándose el pin de
+        // arriba y el veto SSRF entero.
+        .no_proxy()
         // Sin galletas, y **no porque se apaguen acá**: el cliente se compila
         // sin esa función, así que no hay ningún almacén de galletas que
         // pudiera mandar la sesión de otro sitio a quien puso la dirección en
@@ -482,5 +504,69 @@ mod tests {
         let json = serde_json::to_value(&image).unwrap();
         assert_eq!(crate::test_support::json_keys(&json), ["base64", "tipo"]);
         assert_eq!(json["tipo"], "image/png");
+    }
+
+    /// Servidor de prueba en loopback: contesta 200 con el tipo y el cuerpo dados.
+    async fn serve(content_type: &'static str, body: &'static [u8]) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(body);
+                    let _ = socket.write_all(&r).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn fake_url(port: u16) -> url::Url {
+        url::Url::parse(&format!("http://img.attacker.test:{port}/logo.png")).unwrap()
+    }
+
+    /// **El cierre del DNS-rebinding (#170).** El nombre `img.attacker.test` no
+    /// resuelve a nada: si el GET llega al servidor de loopback es porque la
+    /// conexión fue a la IP fijada y no a una segunda resolución del nombre.
+    #[tokio::test]
+    async fn la_conexion_va_a_la_ip_fijada_y_no_a_una_nueva_resolucion_del_nombre() {
+        let addr = serve("image/png", b"\x89PNG-bytes").await;
+        let image = get_pinned(fake_url(addr.port()), "img.attacker.test", &[addr])
+            .await
+            .expect("con la IP fijada el GET llega al servidor");
+        assert_eq!(image.content_type, "image/png");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&image.base64)
+                .unwrap(),
+            b"\x89PNG-bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn lo_que_no_es_una_imagen_se_rechaza_aunque_la_conexion_ande() {
+        let addr = serve("text/html", b"<html>").await;
+        let err = get_pinned(fake_url(addr.port()), "img.attacker.test", &[addr])
+            .await
+            .unwrap_err();
+        assert!(err.contains("no es una imagen"), "{err}");
     }
 }
