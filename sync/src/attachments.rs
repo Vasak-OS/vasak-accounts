@@ -139,8 +139,13 @@ fn percent_decode(value: &str, charset: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                raw.push(b);
+            // Los dos dígitos hex se leen de los bytes, no por índice de `&str`:
+            // un byte alto previo (latin1) deja `i + 1..i + 3` fuera de un límite
+            // de carácter y slicear ahí hace panic.
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                raw.push((hi * 16 + lo) as u8);
                 i += 3;
                 continue;
             }
@@ -583,5 +588,34 @@ datos\r\n\
         ] {
             assert_eq!(decode_part(headers, b"crudo"), b"crudo");
         }
+    }
+    /// Los bytes crudos del header entran como latin1: un byte alto pasa a ser un
+    /// carácter de dos bytes UTF-8, y `%` + un dígito + ese byte alto dejaba el
+    /// corte de dos dígitos en medio del carácter (panic al slicear el `&str`).
+    #[test]
+    fn un_porcentaje_con_byte_alto_no_hace_panic() {
+        // 0xE9 se vuelve «é» (C3 A9): `%a` + `é` corta justo por la mitad.
+        let header = as_latin1(b"attachment; filename*=utf-8''x%a\xE9.pdf");
+        let name = parameter(&header, "filename").unwrap();
+        // El `%a\xE9` no es hex válido: queda literal, sin romper nada.
+        assert!(name.starts_with('x') && name.ends_with(".pdf"), "{name:?}");
+
+        // Y por el camino de los segmentos numerados.
+        let header = as_latin1(b"attachment; filename*0*=utf-8''%a\xE9");
+        assert!(parameter(&header, "filename").is_some());
+    }
+
+    #[test]
+    fn el_porcentaje_valido_sigue_decodificando() {
+        assert_eq!(percent_decode("%C3%A1rbol.pdf", "utf-8"), "árbol.pdf");
+        assert_eq!(
+            parameter("attachment; filename*=utf-8''%C3%A1rbol.pdf", "filename").unwrap(),
+            "árbol.pdf"
+        );
+        // Mayúsculas y minúsculas, y un `%` suelto al final o con un solo dígito.
+        assert_eq!(percent_decode("%c3%a1", "utf-8"), "á");
+        assert_eq!(percent_decode("a%", "utf-8"), "a%");
+        assert_eq!(percent_decode("a%4", "utf-8"), "a%4");
+        assert_eq!(percent_decode("a%zz.pdf", "utf-8"), "a%zz.pdf");
     }
 }
