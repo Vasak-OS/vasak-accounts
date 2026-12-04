@@ -281,6 +281,18 @@ impl<K: KeySource, C: CredentialSource> CalendarSync<K, C> {
         self
     }
 
+    /// Los topes de expansión de esta ronda, con el aviso por defecto
+    /// (`vasak-calendar#11`) tomado de la preferencia **ahora** y no al construir
+    /// la sincronización: así apagarlo o cambiar los minutos vale en la próxima
+    /// vuelta sin reiniciar la sesión, como el detalle del cartel de correo. El
+    /// resto de los topes son los fijos de `self.expansion`.
+    fn round_expansion(&self) -> ExpansionLimits {
+        ExpansionLimits {
+            default_reminder: crate::preferences::calendar_default_reminder(),
+            ..self.expansion
+        }
+    }
+
     async fn set_status(&self, account_id: &str, state: AreaState, detail: &str) {
         if self
             .manager
@@ -484,7 +496,7 @@ impl<K: KeySource, C: CredentialSource> CalendarSync<K, C> {
             account_id,
             notify: self.notify.clone(),
             window,
-            expansion: self.expansion,
+            expansion: self.round_expansion(),
         };
         GraphApiBackend.sync(ctx, &credential).await
     }
@@ -717,7 +729,7 @@ impl<K: KeySource, C: CredentialSource> CalendarSync<K, C> {
             let (max_bytes, window, expansion, deadline) = (
                 self.limits.max_ical_bytes,
                 round.window,
-                self.expansion,
+                self.round_expansion(),
                 round.deadline.into_std(),
             );
             let (rows, too_large) = webdav::off_runtime(move || {
@@ -923,7 +935,7 @@ impl<K: KeySource, C: CredentialSource> CalendarSync<K, C> {
             };
             let last = stale.len() < SHIFT_BATCH_ROWS;
             after = stale.last().map_or(after, |s| s.id);
-            let expansion = self.expansion;
+            let expansion = self.round_expansion();
             let until = deadline.into_std();
             let shifts: Vec<SeriesShift> = match webdav::off_runtime(move || {
                 Ok(shifts_until(&stale, target, &expansion, until))
@@ -939,7 +951,7 @@ impl<K: KeySource, C: CredentialSource> CalendarSync<K, C> {
                 }
                 Err(_) => return true,
             };
-            let expansion = self.expansion;
+            let expansion = self.round_expansion();
             match self
                 .store(account_id, move |s| {
                     s.apply_window_shift(target, &shifts, last, room, &expansion)

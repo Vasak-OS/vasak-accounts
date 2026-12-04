@@ -832,6 +832,41 @@ ALTER TABLE pending_dav_ops_new RENAME TO pending_dav_ops;
 CREATE INDEX pending_dav_ops_by_area ON pending_dav_ops (area, id);
 ";
 
+/// v17 (vasak-calendar#11): los recordatorios pospuestos.
+///
+/// El botón «Posponer» de un cartel de recordatorio anota acá una nueva hora de
+/// disparo para esa ocurrencia-alarma. **Persistente** a propósito —y no en
+/// memoria— porque el caso que justifica el posponer es sobrevivir a la
+/// suspensión: dormir la máquina con un cartel pospuesto y que vuelva a avisar
+/// al despertar. Vive **dentro de la base cifrada** por lo mismo que las colas
+/// del correo (V13): qué eventos pospuso la persona es metadato privado.
+///
+/// `fires_at` es segundos epoch UTC, como `alarms.fires_at`: el planificador lo
+/// compara con la hora de ahora sin mirar ninguna zona. La clave es la misma
+/// terna que identifica una alarma (`object_id`, `recurrence_id`, `position`):
+/// volver a posponer el mismo recordatorio **actualiza** la hora (upsert), no
+/// duplica. Cae con su ocurrencia (`ON DELETE CASCADE`), así que un evento
+/// borrado se lleva sus pospuestos.
+///
+/// **No se borra la fila al avisar**, al revés que las colas del correo: igual
+/// que `alarms`, el planificador no la borra y se protege de repetir con el
+/// borde `since` —un pospuesto ya avisado cae antes del borde y no vuelve a
+/// disparar—. Índice por `fires_at` para el próximo vencimiento.
+const V17: &str = "
+CREATE TABLE reminder_snoozes (
+    object_id     INTEGER NOT NULL,
+    recurrence_id INTEGER NOT NULL,
+    position      INTEGER NOT NULL,
+    fires_at      INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (object_id, recurrence_id, position),
+    FOREIGN KEY (object_id, recurrence_id)
+        REFERENCES occurrences (object_id, recurrence_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX reminder_snoozes_by_time ON reminder_snoozes (fires_at);
+";
+
 /// Todas las migraciones, en orden.
 pub fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -851,6 +886,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(V14),
         M::up(V15),
         M::up(V16),
+        M::up(V17),
     ])
 }
 
@@ -887,7 +923,7 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         apply(&mut connection).unwrap();
         let version = schema_version(&connection).unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
 
         let tables = |c: &Connection| -> Vec<String> {
             let mut statement = c
@@ -952,6 +988,8 @@ mod tests {
             "followups",
             "followups_by_remind",
             "pgp_peers",
+            "reminder_snoozes",
+            "reminder_snoozes_by_time",
         ] {
             assert!(before.iter().any(|t| t == table), "falta {table}");
         }
@@ -1017,7 +1055,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // Lo que había sigue, y la marca nueva es NULL.
         let object_mark: Option<String> = connection
@@ -1060,7 +1098,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // La op sigue, en conflicto, y las columnas nuevas son NULL.
         let (state, server_etag, server_raw): (String, Option<String>, Option<Vec<u8>>) =
@@ -1119,7 +1157,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // El contacto sigue, y la tabla nueva arranca vacía.
         let contacts: i64 = connection
@@ -1231,7 +1269,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // El enlace sigue, y las columnas nuevas arrancan nulas.
         let (resource, photo, media): (String, Option<Vec<u8>>, Option<String>) = connection
@@ -1295,7 +1333,7 @@ mod tests {
 
         apply(&mut connection).unwrap();
         assert_eq!(columns(&connection), before);
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
     }
 
     /// **v11 → v12 no pierde nada**: un enlace con su foto de una base de la v11
@@ -1331,7 +1369,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // Lo que había sigue, y las columnas nuevas traen sus defaults.
         let row: (String, Option<Vec<u8>>, String, i64) = connection
@@ -1389,7 +1427,7 @@ mod tests {
         let object = insert_object(&connection, calendar, "https://x/c/1.ics");
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // Lo que había sigue.
         assert_eq!(
@@ -1487,7 +1525,7 @@ mod tests {
 
         apply(&mut fresh).unwrap();
         assert_eq!(columns(&fresh), before);
-        assert_eq!(schema_version(&fresh).unwrap(), 16);
+        assert_eq!(schema_version(&fresh).unwrap(), 17);
 
         let mut from_v8 = at_version(8);
         apply(&mut from_v8).unwrap();
@@ -1544,7 +1582,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // Lo que había sigue, y las columnas nuevas son NULL.
         let row: (String, Option<String>, i64, Option<i64>, Option<String>) = connection
@@ -1575,7 +1613,7 @@ mod tests {
         let before = columns(&connection);
         apply(&mut connection).unwrap();
         assert_eq!(columns(&connection), before);
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
     }
 
     /// **v14 → v15 no pierde nada**: el cuerpo y el estado S/MIME de una base de la
@@ -1635,7 +1673,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         #[allow(clippy::type_complexity)]
         let row: (
@@ -1703,7 +1741,7 @@ mod tests {
         let before = columns(&connection);
         apply(&mut connection).unwrap();
         assert_eq!(columns(&connection), before);
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
     }
 
     /// **v14 → v15 invalida los cuerpos PGP inline cacheados** (marcador al inicio, con o sin blancos antes): bajo la V14 un mail
@@ -1780,7 +1818,7 @@ mod tests {
         }
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         // Quedan con cuerpo los que no son PGP inline (incluidos los que sólo citan)...
         let con_cuerpo: Vec<i64> = connection
@@ -1931,7 +1969,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         let row: (String, Option<String>, i64, Option<i64>, Option<String>, Option<i64>) =
             connection
@@ -1967,7 +2005,7 @@ mod tests {
         let before = columns(&connection);
         apply(&mut connection).unwrap();
         assert_eq!(columns(&connection), before);
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
     }
 
     /// La marca `pending_op` sólo acepta los dos valores conocidos, o `NULL`.
@@ -2139,7 +2177,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         let count = |sql: &str| -> i64 { connection.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(count("SELECT count(*) FROM mailboxes"), 1);
@@ -2209,7 +2247,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
 
         let count = |sql: &str| -> i64 { connection.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(count("SELECT count(*) FROM mailboxes"), 1);
@@ -2243,7 +2281,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
         let message: String = connection
             .query_row("SELECT message FROM sync_log", [], |row| row.get(0))
             .unwrap();
@@ -2544,7 +2582,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
         assert_eq!(found(&connection, "jose"), vec![id]);
         assert_eq!(count(&connection, "SELECT count(*) FROM contact_emails"), 1);
         assert_eq!(count(&connection, "SELECT count(*) FROM contact_phones"), 1);
@@ -2715,7 +2753,7 @@ mod tests {
             .unwrap();
 
         apply(&mut connection).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), 17);
         assert_eq!(found(&connection, "jose"), vec![id]);
         assert_eq!(count(&connection, "SELECT count(*) FROM occurrences"), 2);
         assert_eq!(count(&connection, "SELECT count(*) FROM contact_emails"), 1);

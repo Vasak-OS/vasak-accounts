@@ -290,12 +290,37 @@ pub async fn supports_actions(connection: &zbus::Connection) -> bool {
 }
 
 /// Abre la aplicación de correo.
+pub fn open_mail_app() {
+    open_app(MAIL_PROGRAM);
+}
+
+/// Lanza un programa sin esperar su salida en línea.
 ///
 /// **Se espera al hijo en una tarea aparte.** Un proceso que termina y que nadie
 /// recoge queda de zombi hasta que muera su padre, y el padre acá es un servicio
-/// que vive toda la sesión: un zombi por cada vez que alguien apretara el botón.
-pub fn open_mail_app() {
-    match tokio::process::Command::new(MAIL_PROGRAM).spawn() {
+/// que vive toda la sesión: un zombi por cada vez que alguien apretara un botón.
+///
+/// `program` es un nombre de binario fijo del código (`vasak-mail`,
+/// `vasak-calendar`), **nunca** texto que venga de un evento: lo que abre un
+/// botón es una aplicación conocida, no algo que eligió quien mandó el dato.
+pub fn open_app(program: &str) {
+    spawn_detached(tokio::process::Command::new(program), program);
+}
+
+/// Abre una URL con el gestor del sistema (`xdg-open`), que elige la aplicación.
+///
+/// Es `xdg-open <url>` con la URL como **argumento**, nunca un shell ni el texto
+/// como programa: el enlace no se ejecuta, se abre. Quien llama ya comprobó que
+/// la URL es de un dominio permitido ([`crate::ical::is_meeting_url`]); igual el
+/// `xdg-open` no interpreta esquemas peligrosos como un `exec`.
+pub fn open_url(url: &str) {
+    let mut command = tokio::process::Command::new("xdg-open");
+    command.arg(url);
+    spawn_detached(command, "xdg-open");
+}
+
+fn spawn_detached(mut command: tokio::process::Command, label: &str) {
+    match command.spawn() {
         Ok(mut child) => {
             tokio::spawn(async move {
                 let _ = child.wait().await;
@@ -304,7 +329,7 @@ pub fn open_mail_app() {
         // Que no esté instalado, o que no se pueda ejecutar. No hay a quién
         // decírselo —el cartel ya se fue— así que queda en el diario.
         Err(error) => {
-            eprintln!("[avisos] no se pudo abrir {MAIL_PROGRAM}: {error}");
+            eprintln!("[avisos] no se pudo abrir {label}: {error}");
         }
     }
 }

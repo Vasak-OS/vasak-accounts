@@ -1531,7 +1531,9 @@ pub(crate) mod tests {
             CalendarApplied::Written {
                 net_bytes: (weekly("s", "20200106T090000Z").len() + old.len()) as i64,
                 net_occurrences: weeks + 1,
-                net_alarms: weeks
+                // Las de la serie (trae su VALARM) más la del aviso por defecto
+                // del suelto, que no trae ninguno.
+                net_alarms: weeks + 1
             }
         );
         let (from, to): (i64, i64) = store
@@ -1543,7 +1545,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(from >= w.start && to < w.end);
-        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), weeks);
+        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), weeks + 1);
         assert_eq!(
             count(
                 &store,
@@ -1591,7 +1593,9 @@ pub(crate) mod tests {
         assert_eq!(count(&store, "SELECT count(*) FROM calendar_objects"), 1);
         assert_eq!(count(&store, "SELECT max(id) FROM calendar_objects"), 1);
         assert_eq!(count(&store, "SELECT count(*) FROM occurrences"), 1);
-        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), 0);
+        // Sin VALARM propio, el suelto recibe el aviso por defecto: una alarma,
+        // y ninguna de las de la serie de antes.
+        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), 1);
 
         store
             .apply_calendar_objects(

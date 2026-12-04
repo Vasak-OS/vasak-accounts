@@ -1014,6 +1014,38 @@ pub struct DueReminder {
     /// Si la hora del evento es la de quien mira: sin zona, o con una que no se
     /// pudo resolver.
     pub floating: bool,
+    /// El enlace de videollamada del evento, o vacío si no hay. Sale del mismo
+    /// [`ical::meeting_url`] que el detalle del evento: es `http`/`https`, pero el
+    /// host puede ser cualquiera (por el camino `CONFERENCE`), así que el consumidor
+    /// lo filtra con [`ical::is_meeting_url`] antes de ofrecer «Unirse» y abrirlo con
+    /// el gestor de URL del sistema.
+    pub meeting_url: String,
+}
+
+/// El enlace de videollamada guardado en el `raw_ical` de un objeto, o vacío.
+///
+/// Reusa [`ical::meeting_url`] —que acepta `http`/`https` de cualquier host—
+/// sobre el `VEVENT` maestro de la serie (el que no tiene
+/// `RECURRENCE-ID`, o el primero): alcanza para el cartel, que no distingue
+/// ocurrencias para el enlace.
+fn meeting_url_of(raw: &str) -> String {
+    let document = ical::parse_document(raw);
+    let events: Vec<&ical::Component> = document
+        .components
+        .iter()
+        .filter(|c| c.name == "VEVENT")
+        .collect();
+    let uid = events.first().and_then(|c| c.value("UID")).unwrap_or("");
+    let same = || {
+        events
+            .iter()
+            .copied()
+            .filter(|c| c.value("UID").unwrap_or("") == uid)
+    };
+    let master = same()
+        .find(|c| c.first("RECURRENCE-ID").is_none())
+        .or_else(|| same().next());
+    master.map(ical::meeting_url).unwrap_or_default()
 }
 
 /// Los recordatorios de una cuenta que disparan en la franja `(since, now]`.
@@ -1042,24 +1074,38 @@ pub fn due_reminders(
 ) -> Result<Vec<DueReminder>, StoreError> {
     let mut statement = connection
         .prepare(
-            "SELECT a.object_id, a.recurrence_id, a.position, a.fires_at, a.action,
-                    coalesce(t.summary, c.summary), o.starts_at, o.all_day, c.zone
-               FROM alarms a INDEXED BY alarms_by_time
+            // Los disparos que tocan son los de las alarmas de verdad en
+            // `(since, now]` —`DISPLAY`/`AUDIO`, nunca `EMAIL`— **más** los
+            // recordatorios pospuestos cuya hora cayó en la misma franja. Un
+            // pospuesto siempre es un cartel (la persona lo pospuso desde uno),
+            // así que entra con `action = 'DISPLAY'` sin mirar el tipo original.
+            "WITH due_fires AS (
+                 SELECT object_id, recurrence_id, position, fires_at, action
+                   FROM alarms INDEXED BY alarms_by_time
+                  WHERE fires_at > ?1 AND fires_at <= ?2
+                    AND action IN ('DISPLAY', 'AUDIO')
+                 UNION ALL
+                 SELECT object_id, recurrence_id, position, fires_at, 'DISPLAY'
+                   FROM reminder_snoozes INDEXED BY reminder_snoozes_by_time
+                  WHERE fires_at > ?1 AND fires_at <= ?2
+             )
+             SELECT df.object_id, df.recurrence_id, df.position, df.fires_at, df.action,
+                    coalesce(t.summary, c.summary), o.starts_at, o.all_day, c.zone, c.raw_ical
+               FROM due_fires df
                JOIN occurrences o
-                 ON o.object_id = a.object_id AND o.recurrence_id = a.recurrence_id
-               JOIN calendar_objects c ON c.id = a.object_id
+                 ON o.object_id = df.object_id AND o.recurrence_id = df.recurrence_id
+               JOIN calendar_objects c ON c.id = df.object_id
                LEFT JOIN object_titles t
                  ON t.object_id = o.object_id AND t.position = o.title
-              WHERE a.fires_at > ? AND a.fires_at <= ?
-                AND a.action IN ('DISPLAY', 'AUDIO')
-                AND (c.pending_op IS NULL OR c.pending_op != 'delete')
-              ORDER BY a.fires_at, a.object_id, a.recurrence_id, a.position
-              LIMIT ?",
+              WHERE (c.pending_op IS NULL OR c.pending_op != 'delete')
+              ORDER BY df.fires_at, df.object_id, df.recurrence_id, df.position
+              LIMIT ?3",
         )
         .map_err(classify)?;
     let rows = statement
         .query_map(rusqlite::params![since, now, limit as i64], |row| {
             let zone: String = row.get(8)?;
+            let raw: String = row.get(9)?;
             Ok(DueReminder {
                 account_id: account_id.to_string(),
                 object_id: row.get(0)?,
@@ -1071,6 +1117,7 @@ pub fn due_reminders(
                 starts_at: row.get(6)?,
                 all_day: row.get(7)?,
                 floating: floating(&zone),
+                meeting_url: meeting_url_of(&raw),
             })
         })
         .map_err(classify)?;
@@ -1083,8 +1130,15 @@ pub fn due_reminders(
 pub fn next_reminder_at(connection: &Connection, now: i64) -> Result<Option<i64>, StoreError> {
     connection
         .query_row(
-            "SELECT min(fires_at) FROM alarms
-              WHERE fires_at > ? AND action IN ('DISPLAY', 'AUDIO')",
+            // El mínimo sobre las alarmas de verdad y sobre los pospuestos: el
+            // próximo disparo es el más cercano de los dos, para no dormir de
+            // largo pasado un pospuesto que vence antes.
+            "SELECT min(fires_at) FROM (
+                 SELECT min(fires_at) AS fires_at FROM alarms
+                  WHERE fires_at > ?1 AND action IN ('DISPLAY', 'AUDIO')
+                 UNION ALL
+                 SELECT min(fires_at) FROM reminder_snoozes WHERE fires_at > ?1
+             )",
             [now],
             |row| row.get::<_, Option<i64>>(0),
         )
@@ -3411,6 +3465,150 @@ mod tests {
         assert_eq!(next_reminder_at(store.connection(), fires).unwrap(), None);
     }
 
+    /// **Posponer sobrevive**: la hora pospuesta vuelve a disparar a su hora,
+    /// con la alarma original ya pasada, y sigue ahí aunque el servicio
+    /// «reinicie» (una lectura nueva con el borde de antes: lo pospuesto está en
+    /// la base, no en la memoria). Sin la tabla `reminder_snoozes` y el `UNION`,
+    /// no hay disparo a las 09:50.
+    #[test]
+    fn un_recordatorio_pospuesto_vuelve_a_disparar_a_su_hora_aun_reiniciando() {
+        let temp = TempDir::new("due-pospuesto");
+        let store = store_with(
+            &temp,
+            &[(
+                "https://x/c/e.ics",
+                &with_alarm("e", "20260926T100000Z", "DISPLAY", "-PT15M"),
+            )],
+        );
+        let fires = at("2026-09-26T09:45:00Z");
+        let snoozed = fires + 300;
+        // La persona apretó «Posponer» a las 09:45: id de objeto 1, ocurrencia y
+        // posición de la alarma que disparó.
+        let (object_id, recurrence_id, position): (i64, i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT object_id, recurrence_id, position FROM alarms",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        store
+            .snooze_reminder(object_id, recurrence_id, position, snoozed, fires)
+            .unwrap();
+
+        // Pasada la alarma original, lo próximo es el pospuesto.
+        assert_eq!(
+            next_reminder_at(store.connection(), fires + 60).unwrap(),
+            Some(snoozed)
+        );
+        // Antes de su hora no sale.
+        let early =
+            due_reminders(store.connection(), "cuenta", fires + 60, snoozed - 1, 50).unwrap();
+        assert!(early.is_empty(), "el pospuesto salió antes de tiempo");
+
+        // Al cruzar su hora sale una vez, como cartel.
+        let crossed =
+            due_reminders(store.connection(), "cuenta", fires + 60, snoozed + 10, 50).unwrap();
+        assert_eq!(crossed.len(), 1);
+        assert_eq!(crossed[0].fires_at, snoozed);
+        assert_eq!(crossed[0].action, "DISPLAY");
+        assert_eq!(crossed[0].title, "Evento e");
+
+        // «Reinicio» con una suspensión de por medio: el borde vuelve a un
+        // instante anterior al pospuesto y la fila sigue ahí; una lectura nueva
+        // lo trae de nuevo, y la franja que ya lo pasó no lo repite.
+        let after_restart = due_reminders(
+            store.connection(),
+            "cuenta",
+            fires + 120,
+            snoozed + 3600,
+            50,
+        )
+        .unwrap();
+        assert_eq!(after_restart.len(), 1);
+        assert_eq!(after_restart[0].fires_at, snoozed);
+        let past =
+            due_reminders(store.connection(), "cuenta", snoozed, snoozed + 3600, 50).unwrap();
+        assert!(
+            past.is_empty(),
+            "el pospuesto se repitió con el borde ya pasado"
+        );
+    }
+
+    /// Volver a posponer el mismo recordatorio actualiza la hora (una sola
+    /// fila), no duplica el cartel.
+    #[test]
+    fn posponer_dos_veces_el_mismo_recordatorio_deja_una_sola_hora() {
+        let temp = TempDir::new("due-pospuesto-dos");
+        let store = store_with(
+            &temp,
+            &[(
+                "https://x/c/e.ics",
+                &with_alarm("e", "20260926T100000Z", "DISPLAY", "-PT15M"),
+            )],
+        );
+        let fires = at("2026-09-26T09:45:00Z");
+        let (o, r, p): (i64, i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT object_id, recurrence_id, position FROM alarms",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        store.snooze_reminder(o, r, p, fires + 300, fires).unwrap();
+        store
+            .snooze_reminder(o, r, p, fires + 900, fires + 600)
+            .unwrap();
+        let rows: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM reminder_snoozes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let due =
+            due_reminders(store.connection(), "cuenta", fires + 60, fires + 3600, 50).unwrap();
+        assert_eq!(due.len(), 1, "salió por la hora vieja y la nueva");
+        assert_eq!(due[0].fires_at, fires + 900);
+    }
+
+    /// El `meeting_url` del recordatorio sale del evento: un host conocido en
+    /// `LOCATION` sí, un esquema raro o un host ajeno no.
+    #[test]
+    fn el_recordatorio_trae_el_enlace_de_videollamada_solo_si_es_valido() {
+        let with_location = |uid: &str, location: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{uid}\r\n\
+                 DTSTART:20260926T100000Z\r\nDURATION:PT1H\r\nLOCATION:{location}\r\n\
+                 BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n\
+                 END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let temp = TempDir::new("due-enlace");
+        let good = with_location("bueno", "https://meet.jit.si/sala");
+        let script = with_location("script", "javascript:alert(1)");
+        let alien = with_location("ajeno", "https://evil.example/sala");
+        let store = store_with(
+            &temp,
+            &[
+                ("https://x/c/a.ics", &good),
+                ("https://x/c/b.ics", &script),
+                ("https://x/c/c.ics", &alien),
+            ],
+        );
+        let fires = at("2026-09-26T09:45:00Z");
+        let due = due_reminders(store.connection(), "cuenta", fires - 60, fires + 60, 50).unwrap();
+        let url_of = |title: &str| {
+            due.iter()
+                .find(|r| r.title == title)
+                .unwrap_or_else(|| panic!("falta {title}"))
+                .meeting_url
+                .clone()
+        };
+        assert_eq!(url_of("bueno"), "https://meet.jit.si/sala");
+        assert_eq!(url_of("script"), "");
+        assert_eq!(url_of("ajeno"), "");
+    }
+
     // -----------------------------------------------------------------------
     // La lectura respeta `pending_op`
     // -----------------------------------------------------------------------
@@ -3505,7 +3703,9 @@ mod tests {
         .unwrap()
         .is_some());
 
-        // Los recordatorios: el de «muere» no dispara.
+        // Los recordatorios: el de «muere» no dispara. «Suelto nuevo» no trae
+        // VALARM, así que recibe el aviso por defecto (15 min antes, el 17 a las
+        // 11:45, dentro de la franja) y dispara después de «vive» (15 de sept.).
         let due = due_reminders(
             store.connection(),
             "cuenta",
@@ -3515,7 +3715,7 @@ mod tests {
         )
         .unwrap();
         let fired: Vec<String> = due.iter().map(|r| r.title.clone()).collect();
-        assert_eq!(fired, vec!["Evento vive"]);
+        assert_eq!(fired, vec!["Evento vive", "Suelto nuevo"]);
     }
 
     /// Una tarea borrada local sin confirmar no se lista; las demás (y una

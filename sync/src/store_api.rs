@@ -3174,7 +3174,17 @@ impl<K: KeySource> StoreService<K> {
     fn start_reminders(&self, connection: zbus::Connection) -> Arc<tokio::sync::Notify> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let source = reminders::StoreSource::new(Arc::clone(&self.manager));
-        let sink = reminders::DesktopSink::new(connection);
+        let sink = reminders::DesktopSink::new(connection.clone());
+        // Atiende los botones del cartel (Abrir / Posponer / Unirse): mira los
+        // mismos ids que el sink guarda, y comparte el `wake` para que un
+        // pospuesto reprograme el planificador sin esperar al techo del sueño.
+        reminders::handle_reminder_actions(
+            connection,
+            sink.shown(),
+            Arc::clone(&self.manager),
+            Arc::clone(&wake),
+            reminders::system_clock(),
+        );
         tokio::spawn(reminders::run(
             source,
             sink,
