@@ -217,6 +217,11 @@ struct Instance {
     span: Span,
     summary: String,
     cancelled: bool,
+    /// Si el `VEVENT` traía algún `VALARM`, aunque ninguno se pudiera leer. El
+    /// aviso por defecto mira esto, no `alarms`: un `VALARM` con `TRIGGER`
+    /// ilegible se filtra al parsear y dejaría `alarms` vacío, pero el evento
+    /// igual trae su alarma y no debe recibir el default.
+    had_alarms: bool,
     alarms: Vec<AlarmSpec>,
 }
 
@@ -374,6 +379,7 @@ fn instance_of(component: &Component, document: &Document, limits: &ExpansionLim
         cancelled: component
             .value("STATUS")
             .is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED")),
+        had_alarms: component.children.iter().any(|c| c.name == "VALARM"),
         alarms: component
             .children
             .iter()
@@ -1105,10 +1111,12 @@ impl EventSeries {
 ///
 /// Un `VEVENT` **con hora y sin ningún `VALARM`** recibe el aviso por defecto
 /// (`default`, segundos antes del comienzo) si está activo (`vasak-calendar#11`):
-/// se mira `source.alarms` —lo que el `VEVENT` trae— y no los instantes que
-/// quedan, para que una alarma con disparo absoluto, que sólo cuelga de la
-/// primera vez, no haga parecer «sin alarma» a las demás y les meta un default
-/// que avisaría doble. Un evento de todo el día no lo recibe.
+/// se mira `source.had_alarms` —si el `VEVENT` traía algún `VALARM`— y no
+/// `source.alarms` ni los instantes que quedan. Así un `VALARM` con disparo
+/// absoluto, que sólo cuelga de la primera vez, no hace parecer «sin alarma» a
+/// las demás, y un `VALARM` con `TRIGGER` ilegible —que se filtra al parsear y
+/// dejaría `alarms` vacío— tampoco: ninguno recibe un default que avisaría
+/// doble. Un evento de todo el día no lo recibe.
 fn alarms_for(
     source: &Instance,
     start: i64,
@@ -1118,7 +1126,7 @@ fn alarms_for(
     first: Option<i64>,
     default: Option<i64>,
 ) -> Vec<AlarmInstance> {
-    if source.alarms.is_empty() {
+    if !source.had_alarms {
         return match default {
             Some(offset) if !all_day => vec![AlarmInstance {
                 position: 0,
@@ -2021,6 +2029,26 @@ mod tests {
             alarm_times(&e),
             vec![vec![("EMAIL".to_string(), at("2026-01-05T09:00:00Z"))]]
         );
+    }
+
+    /// Un `VALARM` con `TRIGGER` ilegible se filtra al parsear y no deja alarmas
+    /// legibles, pero el evento sí trae su alarma: no recibe el aviso por defecto
+    /// (avisaría doble), ni en un evento suelto ni en cada vez de una serie.
+    #[test]
+    fn un_valarm_ilegible_no_dispara_el_aviso_por_defecto() {
+        for recurrence in ["", "RRULE:FREQ=WEEKLY;COUNT=3\r\n"] {
+            let s = series(&event(&format!(
+                "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n{recurrence}\
+                 BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:basura\r\nEND:VALARM\r\n"
+            )));
+            let e = materialize_all(&s, &ExpansionLimits::DEFAULT);
+            assert!(!e.occurrences.is_empty());
+            assert!(
+                e.occurrences.iter().all(|o| o.alarms.is_empty()),
+                "{recurrence:?}: {:?}",
+                alarm_times(&e)
+            );
+        }
     }
 
     /// Una serie con una alarma de disparo absoluto (sólo cuelga de la primera
