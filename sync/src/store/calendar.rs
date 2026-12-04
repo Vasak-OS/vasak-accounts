@@ -1149,6 +1149,16 @@ impl Store {
             // Los recordatorios se van con sus ocurrencias, por la cascada:
             // se cuentan antes y después.
             net_alarms -= alarms_of(&transaction, shift.id)?;
+            // En un reemplazo total (una serie recortada) hay que preservar los
+            // pospuestos de las ocurrencias que sobreviven, como en
+            // `upsert_object`: la cascada se los lleva al borrar (`#11`). El otro
+            // caso sólo borra las ocurrencias fuera de la ventana, que se van de
+            // verdad con sus pospuestos.
+            let snoozes = if shift.replace_all {
+                super::reminder_snooze::saved_for(&transaction, shift.id)?
+            } else {
+                Vec::new()
+            };
             let removed = if shift.replace_all {
                 transaction
                     .prepare_cached("DELETE FROM occurrences WHERE object_id = ?1")
@@ -1179,6 +1189,26 @@ impl Store {
                 insert_occurrence(&transaction, shift.id, shift.calendar_id, occurrence)?;
                 net += 1;
                 changed = true;
+            }
+            if !snoozes.is_empty() {
+                let surviving: std::collections::HashSet<i64> = shift
+                    .added
+                    .iter()
+                    .take(room_here)
+                    .map(|o| o.recurrence_id)
+                    .collect();
+                for (recurrence_id, position, fires_at, created_at) in snoozes {
+                    if surviving.contains(&recurrence_id) {
+                        super::reminder_snooze::upsert(
+                            &transaction,
+                            shift.id,
+                            recurrence_id,
+                            position,
+                            fires_at,
+                            created_at,
+                        )?;
+                    }
+                }
             }
             net_alarms += alarms_of(&transaction, shift.id)?;
             transaction
@@ -1366,13 +1396,33 @@ fn upsert_object(
         })
         .map_err(classify)?;
     // Las ocurrencias de antes se van —con sus recordatorios, por la cascada—
-    // y se escriben las de ahora.
+    // y se escriben las de ahora. Antes de borrarlas guardo los pospuestos: la
+    // cascada se los lleva, pero los de una ocurrencia que sobrevive a la
+    // reescritura (un cambio de título entre posponer y disparar, p. ej.) tienen
+    // que volver, o el recordatorio pospuesto no vuelve a avisar (`#11`).
+    let snoozes = super::reminder_snooze::saved_for(transaction, id)?;
     transaction
         .prepare_cached("DELETE FROM occurrences WHERE object_id = ?1")
         .and_then(|mut s| s.execute([id]))
         .map_err(classify)?;
     for occurrence in &row.occurrences {
         insert_occurrence(transaction, id, calendar_id, occurrence)?;
+    }
+    if !snoozes.is_empty() {
+        let surviving: std::collections::HashSet<i64> =
+            row.occurrences.iter().map(|o| o.recurrence_id).collect();
+        for (recurrence_id, position, fires_at, created_at) in snoozes {
+            if surviving.contains(&recurrence_id) {
+                super::reminder_snooze::upsert(
+                    transaction,
+                    id,
+                    recurrence_id,
+                    position,
+                    fires_at,
+                    created_at,
+                )?;
+            }
+        }
     }
     // Los títulos de las excepciones, una vez por objeto y no por ocurrencia.
     transaction
@@ -1531,7 +1581,9 @@ pub(crate) mod tests {
             CalendarApplied::Written {
                 net_bytes: (weekly("s", "20200106T090000Z").len() + old.len()) as i64,
                 net_occurrences: weeks + 1,
-                net_alarms: weeks
+                // Las de la serie (trae su VALARM) más la del aviso por defecto
+                // del suelto, que no trae ninguno.
+                net_alarms: weeks + 1
             }
         );
         let (from, to): (i64, i64) = store
@@ -1543,7 +1595,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(from >= w.start && to < w.end);
-        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), weeks);
+        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), weeks + 1);
         assert_eq!(
             count(
                 &store,
@@ -1553,6 +1605,106 @@ pub(crate) mod tests {
             "el suelto se guarda aunque esté fuera de la ventana"
         );
         assert_eq!(store.calendar_window().unwrap(), Some(w));
+    }
+
+    /// Una serie semanal con `VALARM` de `count` repeticiones.
+    fn counted(summary: &str, count: u32) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:c\r\nSUMMARY:{summary}\r\n\
+             DTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT={count}\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    fn rewrite(store: &mut Store, cal: &StoredCalendar, raw: &str) {
+        let w = window();
+        store
+            .apply_calendar_objects(
+                cal,
+                &[ObjectOp::Upsert(object("https://x/c/c.ics", raw, w))],
+                w,
+                None,
+                CalendarRoom::UNLIMITED,
+            )
+            .unwrap();
+    }
+
+    fn snoozed_recurrences(store: &Store) -> Vec<i64> {
+        let mut statement = store
+            .connection()
+            .prepare("SELECT recurrence_id FROM reminder_snoozes ORDER BY recurrence_id")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// `vasak-calendar#11`: un recordatorio pospuesto sobrevive a que el evento se
+    /// reescriba (un resync con otro `ctag`) entre posponer y la hora pospuesta;
+    /// la cascada de borrar las ocurrencias se lo llevaba y no volvía a avisar.
+    #[test]
+    fn un_recordatorio_pospuesto_sobrevive_a_reescribir_el_evento() {
+        let temp = TempDir::new("cal-pospuesto");
+        let mut store = open_store(&temp);
+        let cal = calendar(&mut store, "https://x/c/");
+        rewrite(&mut store, &cal, &counted("Antes", 3));
+        let recurrence_id: i64 = store
+            .connection()
+            .query_row(
+                "SELECT recurrence_id FROM occurrences ORDER BY starts_at LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        store
+            .snooze_reminder(1, recurrence_id, 0, at("2026-01-05T09:30:00Z"), 1)
+            .unwrap();
+
+        rewrite(&mut store, &cal, &counted("Después", 3));
+
+        let kept: (i64, i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT recurrence_id, fires_at, created_at FROM reminder_snoozes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (recurrence_id, at("2026-01-05T09:30:00Z"), 1));
+    }
+
+    /// Lo contrario: el pospuesto de una ocurrencia que desapareció de verdad no
+    /// vuelve, y el de la que sigue sí.
+    #[test]
+    fn el_pospuesto_de_una_ocurrencia_que_desaparece_no_se_repone() {
+        let temp = TempDir::new("cal-pospuesto-baja");
+        let mut store = open_store(&temp);
+        let cal = calendar(&mut store, "https://x/c/");
+        rewrite(&mut store, &cal, &counted("Serie", 3));
+        let ids: Vec<i64> = {
+            let mut statement = store
+                .connection()
+                .prepare("SELECT recurrence_id FROM occurrences ORDER BY starts_at")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(ids.len(), 3);
+        for id in [ids[0], ids[2]] {
+            store
+                .snooze_reminder(1, id, 0, at("2026-02-01T09:30:00Z"), 1)
+                .unwrap();
+        }
+
+        rewrite(&mut store, &cal, &counted("Serie", 2));
+
+        assert_eq!(snoozed_recurrences(&store), vec![ids[0]]);
     }
 
     /// Reescribir un objeto lo reemplaza en su lugar —mismo `id`— y sus
@@ -1591,7 +1743,9 @@ pub(crate) mod tests {
         assert_eq!(count(&store, "SELECT count(*) FROM calendar_objects"), 1);
         assert_eq!(count(&store, "SELECT max(id) FROM calendar_objects"), 1);
         assert_eq!(count(&store, "SELECT count(*) FROM occurrences"), 1);
-        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), 0);
+        // Sin VALARM propio, el suelto recibe el aviso por defecto: una alarma,
+        // y ninguna de las de la serie de antes.
+        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), 1);
 
         store
             .apply_calendar_objects(
@@ -1931,6 +2085,77 @@ pub(crate) mod tests {
             CalendarApplied::Written { net_alarms, .. } if net_alarms == (added - before) as i64
         ));
         assert_eq!(store.alarm_count().unwrap(), added);
+    }
+
+    /// `vasak-calendar#11`: el corrimiento de una serie recortada (`replace_all`)
+    /// borra y reinserta todas las ocurrencias; el pospuesto de una que sigue en
+    /// la nueva ventana tiene que sobrevivir a la cascada.
+    #[test]
+    fn un_pospuesto_sobrevive_al_corrimiento_de_una_serie_recortada() {
+        let temp = TempDir::new("cal-pospuesto-corrimiento");
+        let mut store = open_store(&temp);
+        let cal = calendar(&mut store, "https://x/c/");
+        let later = Window::around(Utc.with_ymd_and_hms(2026, 10, 6, 15, 0, 0).unwrap());
+        let small = ExpansionLimits {
+            max_occurrences: 10,
+            ..ExpansionLimits::DEFAULT
+        };
+        let (index, occurrences) = derive_with_occurrences(daily_with_alarms(), later, &small);
+        assert_eq!(index.expansion, ExpansionState::Truncated);
+        store
+            .apply_calendar_objects(
+                &cal,
+                &[ObjectOp::Upsert(Box::new(ObjectRow {
+                    href: "https://x/c/d.ics".into(),
+                    etag: None,
+                    raw_ical: daily_with_alarms().into(),
+                    index,
+                    occurrences,
+                }))],
+                later,
+                None,
+                CalendarRoom::UNLIMITED,
+            )
+            .unwrap();
+        let next = Window::around(Utc.with_ymd_and_hms(2026, 10, 7, 15, 0, 0).unwrap());
+        let shifts: Vec<SeriesShift> = store
+            .stale_series(next, 0, SHIFT_BATCH_ROWS)
+            .unwrap()
+            .iter()
+            .map(|s| shift_series(s, next, &ExpansionLimits::DEFAULT))
+            .collect();
+        assert!(shifts[0].replace_all);
+        // Una ocurrencia que está hoy y también en lo que se reinserta.
+        let (object_id, recurrence_id): (i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT object_id, recurrence_id FROM occurrences ORDER BY starts_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            shifts[0]
+                .added
+                .iter()
+                .any(|o| o.recurrence_id == recurrence_id),
+            "la ocurrencia elegida tiene que sobrevivir al corrimiento"
+        );
+        store
+            .snooze_reminder(object_id, recurrence_id, 0, at("2026-10-06T16:00:00Z"), 1)
+            .unwrap();
+
+        store
+            .apply_window_shift(
+                next,
+                &shifts,
+                true,
+                CalendarRoom::UNLIMITED,
+                &ExpansionLimits::DEFAULT,
+            )
+            .unwrap();
+
+        assert_eq!(snoozed_recurrences(&store), vec![recurrence_id]);
     }
 
     /// **Los títulos no se copian a cada ocurrencia.** Una `THISANDFUTURE`

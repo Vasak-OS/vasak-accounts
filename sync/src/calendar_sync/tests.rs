@@ -332,7 +332,12 @@ async fn la_carga_inicial_trae_eventos_y_tareas_y_guarda_el_token() {
         (750..=760).contains(&daily_count),
         "{daily_count} días desde el 1 de septiembre hasta la ventana"
     );
-    assert_eq!(f.count("SELECT count(*) FROM alarms").await, daily_count);
+    // La diaria trae su VALARM (uno por día); la reunión no trae ninguno y recibe
+    // el aviso por defecto (uno). La tarea no tiene recordatorios.
+    assert_eq!(
+        f.count("SELECT count(*) FROM alarms").await,
+        daily_count + 1
+    );
 
     let raw: String = f
         .query(|c| {
@@ -449,7 +454,9 @@ async fn un_404_borra_el_objeto_sus_ocurrencias_y_sus_recordatorios() {
     assert_eq!(report.removed, 1);
     assert_eq!(f.summaries().await, vec!["Uno"]);
     assert_eq!(f.count("SELECT count(*) FROM occurrences").await, 1);
-    assert_eq!(f.count("SELECT count(*) FROM alarms").await, 0);
+    // Se fueron los de la diaria; queda sólo el aviso por defecto de «Uno», que
+    // no trae VALARM propio.
+    assert_eq!(f.count("SELECT count(*) FROM alarms").await, 1);
 }
 
 /// Sin `sync-collection`, por ETag: lo nuevo y lo cambiado se traen, lo que

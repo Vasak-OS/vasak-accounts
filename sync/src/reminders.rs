@@ -40,12 +40,14 @@
 //! un lote de calendario puede haber aparecido un recordatorio más cercano, y
 //! hay que reprogramar sin esperar al techo.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 
 use crate::calendar_sync::Clock;
+use crate::ical;
 use crate::notifications;
 use crate::store::calendar_read::{self, DueReminder};
 use crate::store::key::KeySource;
@@ -68,6 +70,47 @@ const APP_NAME: &str = "VasakOS Calendario";
 const ICON: &str = "appointment-soon";
 /// La entrada de menú (`.desktop`) de la aplicación de calendario.
 const DESKTOP_ENTRY: &str = "vasak-calendar";
+/// El binario de la aplicación de calendario, que abre el botón «Abrir». Que el
+/// servicio lo sepa es la misma atadura chica que el del correo: la alternativa
+/// es avisarle a la ventana, que es justo la que no está corriendo.
+const CALENDAR_PROGRAM: &str = "vasak-calendar";
+
+/// Los identificadores de los botones del cartel, con los que vuelve la señal
+/// `ActionInvoked`. No se ven: lo que se lee es la etiqueta de al lado.
+const OPEN_ACTION: &str = "abrir";
+const SNOOZE_ACTION: &str = "posponer";
+const JOIN_ACTION: &str = "unirse";
+
+/// Cuánto pospone el botón «Posponer»: cinco minutos.
+const SNOOZE_SECONDS: i64 = 5 * 60;
+
+/// Cuántos carteles de recordatorio se recuerdan para atender sus botones. Un
+/// cartel puede quedar en el centro de notificaciones un buen rato, así que no
+/// se olvida apenas se muestra; pero tampoco se guardan sin límite —el servicio
+/// vive toda la sesión—, así que al pasar el tope se olvida el más viejo.
+const REMEMBERED_REMINDERS: usize = 128;
+
+/// Los botones de un cartel de recordatorio, según lo que se puede ofrecer.
+///
+/// Sólo si el servidor de notificaciones sabe dibujar botones (`supports`), y
+/// «Unirse» sólo si el evento trae enlace de videollamada (`has_meeting`).
+/// «Abrir» levanta el calendario; «Posponer 5 min» reprograma el recordatorio.
+/// Los tres textos y sus identificadores son fijos, así que las variantes son
+/// listas estáticas y no hace falta construir nada.
+fn reminder_actions(supports: bool, has_meeting: bool) -> &'static [(&'static str, &'static str)] {
+    const NONE: &[(&str, &str)] = &[];
+    const BASE: &[(&str, &str)] = &[(OPEN_ACTION, "Abrir"), (SNOOZE_ACTION, "Posponer 5 min")];
+    const WITH_JOIN: &[(&str, &str)] = &[
+        (OPEN_ACTION, "Abrir"),
+        (SNOOZE_ACTION, "Posponer 5 min"),
+        (JOIN_ACTION, "Unirse"),
+    ];
+    match (supports, has_meeting) {
+        (false, _) => NONE,
+        (true, false) => BASE,
+        (true, true) => WITH_JOIN,
+    }
+}
 
 /// De dónde salen los recordatorios que toca mirar. Una implementación en
 /// producción —el almacén local— y otra en las pruebas —una lista en memoria
@@ -279,19 +322,36 @@ impl<K: KeySource> ReminderSource for StoreSource<K> {
 /// que pisa al anterior perdería el de hace cinco minutos.
 pub struct DesktopSink {
     connection: zbus::Connection,
+    /// Qué evento hay detrás de cada cartel mostrado, por su id, para atender sus
+    /// botones. Compartido con [`handle_reminder_actions`], que mira los mismos
+    /// ids que este sink guarda.
+    shown: Arc<tokio::sync::Mutex<ShownReminders>>,
 }
 
 impl DesktopSink {
     pub fn new(connection: zbus::Connection) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            shown: Arc::new(tokio::sync::Mutex::new(ShownReminders::default())),
+        }
+    }
+
+    /// El registro de carteles mostrados, para pasárselo al atendedor de botones.
+    pub fn shown(&self) -> Arc<tokio::sync::Mutex<ShownReminders>> {
+        Arc::clone(&self.shown)
     }
 }
 
 /// La tarjeta de un recordatorio: de qué aplicación es, su ícono y su entrada de
-/// menú, con el texto ya armado. Separada del envío real para poder comprobar
-/// cómo se presenta sin un bus detrás. Cada recordatorio es nuevo
-/// (`replaces: 0`) y no lleva botones.
-fn reminder_card<'a>(title: &'a str, body: &'a str) -> notifications::Card<'a> {
+/// menú, con el texto ya armado y los botones que correspondan. Separada del
+/// envío real para poder comprobar cómo se presenta sin un bus detrás. Cada
+/// recordatorio es nuevo (`replaces: 0`): son eventos distintos y uno no pisa al
+/// anterior.
+fn reminder_card<'a>(
+    title: &'a str,
+    body: &'a str,
+    actions: &'a [(&'a str, &'a str)],
+) -> notifications::Card<'a> {
     notifications::Card {
         app_name: APP_NAME,
         icon: ICON,
@@ -299,7 +359,7 @@ fn reminder_card<'a>(title: &'a str, body: &'a str) -> notifications::Card<'a> {
         replaces: 0,
         title,
         body,
-        actions: &[],
+        actions,
     }
 }
 
@@ -311,7 +371,224 @@ impl ReminderSink for DesktopSink {
             Utc::now().timestamp(),
             reminder.all_day,
         );
-        let _ = notifications::show(&self.connection, &reminder_card(&title, &body)).await;
+        // Preguntado cada vez, como el correo: el servidor de notificaciones se
+        // puede reiniciar sin que el servicio se entere. «Unirse» sólo si el
+        // enlace es uno que el botón va a poder abrir —el **mismo** filtro que
+        // usa la acción ([`ical::is_meeting_url`])—: un `CONFERENCE` de un host
+        // que no está en la lista llega con `meeting_url` lleno pero no se abre,
+        // y mostrar el botón ahí sería ofrecer algo que no hace nada.
+        let actions = reminder_actions(
+            notifications::supports_actions(&self.connection).await,
+            ical::is_meeting_url(&reminder.meeting_url),
+        );
+        let card = reminder_card(&title, &body, actions);
+        if let Some(id) = notifications::show(&self.connection, &card).await {
+            self.shown
+                .lock()
+                .await
+                .remember(id, ReminderTarget::from(reminder));
+        }
+    }
+}
+
+/// Lo que hace falta para atender los botones de un cartel ya mostrado: a qué
+/// ocurrencia-alarma apunta —para posponerla— y su enlace de videollamada —para
+/// «Unirse»—. El texto ya se fue con el cartel; esto es sólo la identidad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderTarget {
+    pub account_id: String,
+    pub object_id: i64,
+    pub recurrence_id: i64,
+    pub position: i64,
+    pub meeting_url: String,
+}
+
+impl From<&DueReminder> for ReminderTarget {
+    fn from(reminder: &DueReminder) -> Self {
+        Self {
+            account_id: reminder.account_id.clone(),
+            object_id: reminder.object_id,
+            recurrence_id: reminder.recurrence_id,
+            position: reminder.position,
+            meeting_url: reminder.meeting_url.clone(),
+        }
+    }
+}
+
+/// Los carteles de recordatorio mostrados, por su id, para saber a qué evento
+/// apunta el botón que alguien apriete.
+///
+/// `ActionInvoked` llega **por cada botón de cualquier cartel del escritorio**,
+/// no sólo los propios; un id que no está acá no es nuestro y se ignora, igual
+/// que [`crate::notifications::ShownNotifications::is_ours`] con el correo. Se
+/// acota a [`REMEMBERED_REMINDERS`]: al pasar el tope se olvida el más viejo.
+#[derive(Default)]
+pub struct ShownReminders {
+    by_id: HashMap<u32, ReminderTarget>,
+    order: VecDeque<u32>,
+}
+
+impl ShownReminders {
+    pub fn remember(&mut self, id: u32, target: ReminderTarget) {
+        // El servidor devuelve `0` cuando no quiere que lo reemplacen; no es el
+        // id de ningún cartel real, así que no se guarda.
+        if id == 0 {
+            return;
+        }
+        if self.by_id.insert(id, target).is_none() {
+            self.order.push_back(id);
+            while self.order.len() > REMEMBERED_REMINDERS {
+                if let Some(old) = self.order.pop_front() {
+                    self.by_id.remove(&old);
+                }
+            }
+        }
+    }
+
+    pub fn target(&self, id: u32) -> Option<ReminderTarget> {
+        self.by_id.get(&id).cloned()
+    }
+}
+
+/// Lo que un botón de un cartel de recordatorio pide hacer, ya decidido y
+/// validado, antes de tocar el bus, el almacén o un proceso.
+///
+/// Separado del lazo que lee la señal para poder probar la decisión —en
+/// particular que «Unirse» sólo sale con una URL de dominio permitido y que
+/// «Posponer» calcula bien la hora— sin un bus ni una base detrás.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReminderCommand {
+    /// Levantar la aplicación de calendario (sin enlace profundo: no hay
+    /// contrato para llevar a un evento).
+    OpenApp,
+    /// Reprogramar este recordatorio a `fires_at`.
+    Snooze {
+        object_id: i64,
+        recurrence_id: i64,
+        position: i64,
+        fires_at: i64,
+    },
+    /// Abrir el enlace de videollamada con el gestor del sistema.
+    Join { url: String },
+}
+
+/// Qué pide un botón, o `None` si no es uno que atendemos (ni «Unirse» con un
+/// enlace que no pasa el filtro de dominio: no se abre un host arbitrario que
+/// escribió el emisor del iCalendar).
+fn reminder_command(action: &str, target: &ReminderTarget, now: i64) -> Option<ReminderCommand> {
+    match action {
+        OPEN_ACTION => Some(ReminderCommand::OpenApp),
+        SNOOZE_ACTION => Some(ReminderCommand::Snooze {
+            object_id: target.object_id,
+            recurrence_id: target.recurrence_id,
+            position: target.position,
+            fires_at: now.saturating_add(SNOOZE_SECONDS),
+        }),
+        JOIN_ACTION => ical::is_meeting_url(&target.meeting_url).then(|| ReminderCommand::Join {
+            url: target.meeting_url.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Cuánto se espera antes de reintentar escuchar la señal si la conexión se
+/// corta: sin esto, el botón dejaría de contestar hasta reiniciar la sesión.
+const ACTION_RETRY: Duration = Duration::from_secs(5);
+
+/// Atiende los botones de los carteles de recordatorio, en su propia tarea que
+/// vive toda la sesión: un cartel puede seguir en el centro de notificaciones y
+/// que alguien lo apriete mucho después.
+pub fn handle_reminder_actions<K: KeySource>(
+    connection: zbus::Connection,
+    shown: Arc<tokio::sync::Mutex<ShownReminders>>,
+    manager: Arc<StoreManager<K>>,
+    wake: Arc<tokio::sync::Notify>,
+    clock: Clock,
+) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) =
+                follow_reminder_actions(&connection, &shown, &manager, &wake, &clock).await
+            {
+                eprintln!("[recordatorios] no se puede atender el botón del cartel: {e}");
+            }
+            tokio::time::sleep(ACTION_RETRY).await;
+        }
+    });
+}
+
+async fn follow_reminder_actions<K: KeySource>(
+    connection: &zbus::Connection,
+    shown: &tokio::sync::Mutex<ShownReminders>,
+    manager: &StoreManager<K>,
+    wake: &tokio::sync::Notify,
+    clock: &Clock,
+) -> Result<(), String> {
+    use futures_util::StreamExt;
+
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.Notifications")
+        .and_then(|r| r.member("ActionInvoked"))
+        .map_err(|e| format!("no se pudo armar el filtro: {e}"))?
+        .build();
+
+    let mut bus_signals = zbus::MessageStream::for_match_rule(rule, connection, None)
+        .await
+        .map_err(|e| format!("no se pudo escuchar «ActionInvoked»: {e}"))?;
+
+    while let Some(Ok(message)) = bus_signals.next().await {
+        let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
+            continue;
+        };
+        // El número del cartel importa: la señal llega por cada botón de
+        // cualquier cartel, no sólo los propios. Un id que no guardamos no es
+        // nuestro.
+        let Some(target) = shown.lock().await.target(id) else {
+            continue;
+        };
+        let Some(command) = reminder_command(&action, &target, clock().timestamp()) else {
+            continue;
+        };
+        run_command(command, &target.account_id, manager, wake).await;
+    }
+
+    Err("el bus de sesión cerró la conexión".into())
+}
+
+/// Ejecuta la orden ya decidida. La parte impura: abre un proceso, o escribe el
+/// pospuesto en el almacén y despierta al planificador para que lo reprograme.
+async fn run_command<K: KeySource>(
+    command: ReminderCommand,
+    account_id: &str,
+    manager: &StoreManager<K>,
+    wake: &tokio::sync::Notify,
+) {
+    match command {
+        ReminderCommand::OpenApp => notifications::open_app(CALENDAR_PROGRAM),
+        ReminderCommand::Join { url } => notifications::open_url(&url),
+        ReminderCommand::Snooze {
+            object_id,
+            recurrence_id,
+            position,
+            fires_at,
+        } => {
+            // `created_at` es sólo metadato; se deriva para no arrastrar otro
+            // reloj hasta acá.
+            let created_at = fires_at.saturating_sub(SNOOZE_SECONDS);
+            let who = account_id.to_string();
+            match manager
+                .with_store(account_id, move |store| {
+                    store.snooze_reminder(object_id, recurrence_id, position, fires_at, created_at)
+                })
+                .await
+            {
+                // Hay un disparo nuevo más cercano que el sueño actual: que el
+                // planificador reprograme sin esperar al techo.
+                Ok(()) => wake.notify_one(),
+                Err(error) => log_unless_closed(&who, error),
+            }
+        }
     }
 }
 
@@ -332,6 +609,7 @@ mod tests {
             starts_at: fires_at + 900,
             all_day: false,
             floating: false,
+            meeting_url: String::new(),
         }
     }
 
@@ -554,7 +832,7 @@ mod tests {
     /// menú, y no lleva botones ni reemplaza a ninguno.
     #[test]
     fn la_tarjeta_dice_de_que_aplicacion_es() {
-        let card = reminder_card("Recordatorio", "Reunión — en 15 minutos");
+        let card = reminder_card("Recordatorio", "Reunión — en 15 minutos", &[]);
         assert_eq!(card.app_name, "VasakOS Calendario");
         assert_eq!(card.icon, "appointment-soon");
         assert_eq!(card.desktop_entry, "vasak-calendar");
@@ -562,6 +840,196 @@ mod tests {
         assert!(card.actions.is_empty());
         assert_eq!(card.title, "Recordatorio");
         assert_eq!(card.body, "Reunión — en 15 minutos");
+    }
+
+    fn target_with(meeting_url: &str) -> ReminderTarget {
+        ReminderTarget {
+            account_id: "cuenta".into(),
+            object_id: 7,
+            recurrence_id: 3,
+            position: 1,
+            meeting_url: meeting_url.into(),
+        }
+    }
+
+    /// Los botones del cartel dependen de lo que el servidor sabe dibujar y de si
+    /// el evento trae enlace: sin soporte, ninguno; con soporte, «Abrir» y
+    /// «Posponer»; «Unirse» sólo con enlace.
+    #[test]
+    fn el_cartel_arma_los_botones_segun_capacidad_y_enlace() {
+        assert!(reminder_actions(false, false).is_empty());
+        assert!(reminder_actions(false, true).is_empty());
+        fn ids(a: &'static [(&'static str, &'static str)]) -> Vec<&'static str> {
+            a.iter().map(|(id, _)| *id).collect()
+        }
+        assert_eq!(ids(reminder_actions(true, false)), ["abrir", "posponer"]);
+        assert_eq!(
+            ids(reminder_actions(true, true)),
+            ["abrir", "posponer", "unirse"]
+        );
+        assert_eq!(reminder_actions(true, true)[2].1, "Unirse");
+    }
+
+    /// «Abrir» y «Posponer» se atienden siempre; «Posponer» calcula cinco
+    /// minutos desde ahora sobre la alarma exacta; un botón desconocido no hace
+    /// nada.
+    #[test]
+    fn abrir_y_posponer_deciden_la_orden_correcta() {
+        let target = target_with("");
+        assert_eq!(
+            reminder_command("abrir", &target, 1_000),
+            Some(ReminderCommand::OpenApp)
+        );
+        assert_eq!(
+            reminder_command("posponer", &target, 1_000),
+            Some(ReminderCommand::Snooze {
+                object_id: 7,
+                recurrence_id: 3,
+                position: 1,
+                fires_at: 1_300,
+            })
+        );
+        assert_eq!(reminder_command("borrar", &target, 1_000), None);
+        assert_eq!(reminder_command("default", &target, 1_000), None);
+    }
+
+    /// «Unirse» es la segunda puerta antes del `xdg-open`: sólo `http`/`https` de
+    /// un dominio de videollamada conocido; un esquema raro, un archivo o un host
+    /// ajeno no producen orden, aunque lleguen en `meeting_url`.
+    #[test]
+    fn unirse_solo_abre_enlaces_de_videollamada_permitidos() {
+        let join = |url: &str| reminder_command("unirse", &target_with(url), 0);
+        assert_eq!(
+            join("https://meet.jit.si/sala"),
+            Some(ReminderCommand::Join {
+                url: "https://meet.jit.si/sala".into()
+            })
+        );
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://meet.jit.si/sala",
+            "https://evil.example/sala",
+            "https://meet.jit.si.evil.example/sala",
+        ] {
+            assert_eq!(join(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Los carteles recordados se acotan, no se guarda el id 0 y los más viejos
+    /// se olvidan al pasar el tope.
+    #[test]
+    fn los_carteles_recordados_se_acotan() {
+        let mut shown = ShownReminders::default();
+        shown.remember(0, target_with(""));
+        assert_eq!(shown.target(0), None);
+        for id in 1..=(REMEMBERED_REMINDERS as u32 + 1) {
+            shown.remember(id, target_with(""));
+        }
+        assert_eq!(shown.target(1), None, "el más viejo no se olvidó");
+        assert!(shown.target(2).is_some());
+        assert!(shown.target(REMEMBERED_REMINDERS as u32 + 1).is_some());
+    }
+
+    /// El sink arma los botones según lo que dice el servidor (`actions` en
+    /// `GetCapabilities`) y el enlace del evento, y recuerda a qué evento apunta
+    /// el id del cartel: el atendedor sólo actúa sobre ids que el sink guardó.
+    #[tokio::test]
+    async fn el_sink_manda_los_botones_y_recuerda_el_cartel() {
+        use std::collections::HashMap;
+        use std::sync::Mutex as StdMutex;
+        use zbus::zvariant::OwnedValue;
+
+        struct FakeNotifications {
+            actions: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[zbus::interface(name = "org.freedesktop.Notifications")]
+        impl FakeNotifications {
+            #[allow(clippy::too_many_arguments)]
+            async fn notify(
+                &self,
+                _app_name: String,
+                _replaces_id: u32,
+                _app_icon: String,
+                _summary: String,
+                _body: String,
+                actions: Vec<String>,
+                _hints: HashMap<String, OwnedValue>,
+                _expire_timeout: i32,
+            ) -> u32 {
+                *self.actions.lock().unwrap() = actions;
+                77
+            }
+
+            async fn get_capabilities(&self) -> Vec<String> {
+                vec!["actions".to_string(), "body".to_string()]
+            }
+        }
+
+        let (server_end, client_end) = tokio::net::UnixStream::pair().unwrap();
+        let server = zbus::connection::Builder::unix_stream(server_end)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .build();
+        let client = zbus::connection::Builder::unix_stream(client_end)
+            .p2p()
+            .build();
+        let (server, client) = tokio::join!(server, client);
+        let (server, client) = (server.unwrap(), client.unwrap());
+
+        let actions = Arc::new(StdMutex::new(Vec::new()));
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/Notifications",
+                FakeNotifications {
+                    actions: Arc::clone(&actions),
+                },
+            )
+            .await
+            .unwrap();
+
+        let sink = DesktopSink::new(client);
+        let mut due = reminder(1000, "DISPLAY");
+        due.meeting_url = "https://meet.jit.si/sala".into();
+        sink.show(&due).await;
+
+        assert_eq!(
+            *actions.lock().unwrap(),
+            [
+                "abrir",
+                "Abrir",
+                "posponer",
+                "Posponer 5 min",
+                "unirse",
+                "Unirse"
+            ]
+        );
+        let shown = sink.shown();
+        let guard = shown.lock().await;
+        assert_eq!(guard.target(77), Some(ReminderTarget::from(&due)));
+        assert_eq!(guard.target(78), None, "un id ajeno no se atiende");
+        drop(guard);
+
+        // Sin enlace, sin «Unirse».
+        sink.show(&reminder(2000, "DISPLAY")).await;
+        assert_eq!(
+            *actions.lock().unwrap(),
+            ["abrir", "Abrir", "posponer", "Posponer 5 min"]
+        );
+
+        // Un enlace de un host que no está en la lista (llega por `CONFERENCE`)
+        // tampoco ofrece «Unirse»: el botón no podría abrirlo.
+        let mut alien = reminder(3000, "DISPLAY");
+        alien.meeting_url = "https://talk.example.org/call/abc".into();
+        sink.show(&alien).await;
+        assert_eq!(
+            *actions.lock().unwrap(),
+            ["abrir", "Abrir", "posponer", "Posponer 5 min"]
+        );
     }
 
     #[test]

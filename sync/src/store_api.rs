@@ -2660,6 +2660,13 @@ fn put_calendar_object_in_store(
     let window = store
         .calendar_window()?
         .unwrap_or_else(|| Window::around(chrono::Utc::now()));
+    // El aviso por defecto de un evento sin `VALARM` sale de la preferencia de
+    // `vasak-calendar`, igual que en el sync: un evento guardado acá sin alarma
+    // respeta que la persona lo haya apagado o cambiado (`vasak-calendar#11`).
+    let limits = ExpansionLimits {
+        default_reminder: crate::preferences::calendar_default_reminder(),
+        ..ExpansionLimits::DEFAULT
+    };
     if if_match.is_empty() {
         forbid_id_on_create(obj)?;
         let calendar = store
@@ -2670,7 +2677,7 @@ fn put_calendar_object_in_store(
         let href = child_href(&calendar.href, &uid, ".ics");
         let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let raw = patch.new_raw(&uid, &dtstamp).map_err(serialize_error)?;
-        let (index, occurrences) = derive_with_occurrences(&raw, window, &ExpansionLimits::DEFAULT);
+        let (index, occurrences) = derive_with_occurrences(&raw, window, &limits);
         let row = ObjectRow {
             href: href.clone(),
             etag: None,
@@ -2692,8 +2699,7 @@ fn put_calendar_object_in_store(
             return Err(StoreError::InvalidArgument(patch.wrong_calendar().into()));
         }
         let edited = patch.apply(&raw).map_err(serialize_error)?;
-        let (index, occurrences) =
-            derive_with_occurrences(&edited, window, &ExpansionLimits::DEFAULT);
+        let (index, occurrences) = derive_with_occurrences(&edited, window, &limits);
         let row = ObjectRow {
             href: href.clone(),
             etag: Some(if_match.to_string()),
@@ -3174,7 +3180,17 @@ impl<K: KeySource> StoreService<K> {
     fn start_reminders(&self, connection: zbus::Connection) -> Arc<tokio::sync::Notify> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let source = reminders::StoreSource::new(Arc::clone(&self.manager));
-        let sink = reminders::DesktopSink::new(connection);
+        let sink = reminders::DesktopSink::new(connection.clone());
+        // Atiende los botones del cartel (Abrir / Posponer / Unirse): mira los
+        // mismos ids que el sink guarda, y comparte el `wake` para que un
+        // pospuesto reprograme el planificador sin esperar al techo del sueño.
+        reminders::handle_reminder_actions(
+            connection,
+            sink.shown(),
+            Arc::clone(&self.manager),
+            Arc::clone(&wake),
+            reminders::system_clock(),
+        );
         tokio::spawn(reminders::run(
             source,
             sink,
@@ -3219,6 +3235,90 @@ mod tests {
     use crate::store::paths::tests::TempDir;
 
     const IFACE: &str = "ar.net.vasak.os.AccountsStore";
+
+    /// Lo que corre en el proceso hijo de la prueba de abajo: crea y edita un
+    /// evento con hora y sin `VALARM` por el camino de escritura local, y dice los
+    /// segundos de anticipación de cada aviso que le quedó.
+    #[test]
+    #[ignore = "la corre como proceso hijo la prueba de abajo"]
+    fn sonda_de_escritura_local() {
+        let temp = TempDir::new("sonda-aviso");
+        let mut store = crate::store::contacts::tests::open_store(&temp);
+        let cal = calendar(&mut store, "https://x/a/");
+        let start = chrono::Utc::now() + chrono::Duration::days(2);
+        let payload = serde_json::json!({
+            "summary": "Sin alarma",
+            "start": { "value": start.format("%Y%m%dT%H%M%SZ").to_string() },
+            "end": { "value": (start + chrono::Duration::hours(1)).format("%Y%m%dT%H%M%SZ").to_string() },
+        })
+        .to_string();
+        let lead = |store: &Store| -> Vec<i64> {
+            let mut statement = store
+                .connection()
+                .prepare(
+                    "SELECT o.starts_at - a.fires_at FROM alarms a JOIN occurrences o
+                     USING (object_id, recurrence_id) ORDER BY 1",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let (id, _) =
+            put_event_in_store(&mut store, cal.id, &payload, "", Some("u1".into()), "").unwrap();
+        println!("SONDA crear={:?}", lead(&store));
+        let edit = serde_json::json!({ "id": id, "summary": "Editado" }).to_string();
+        put_event_in_store(&mut store, cal.id, &edit, "\"1\"", None, "").unwrap();
+        println!("SONDA editar={:?}", lead(&store));
+    }
+
+    /// `vasak-calendar#11`: lo que se escribe localmente respeta la preferencia de
+    /// aviso por defecto de `vasak-calendar/preferencias.json`, como el sync. Con
+    /// el aviso apagado un evento nuevo o editado no trae alarma; con 30 minutos,
+    /// trae una de 30 (no la de 15 fija).
+    ///
+    /// En un proceso aparte, con `XDG_CONFIG_HOME` propio: escribirlo acá
+    /// cambiaría el entorno de las demás pruebas que corren a la vez.
+    #[test]
+    fn la_escritura_local_respeta_el_aviso_por_defecto_configurado() {
+        for (preferences, expected) in [
+            (r#"{"recordatorio_por_defecto": {"activo": false}}"#, "[]"),
+            (
+                r#"{"recordatorio_por_defecto": {"activo": true, "minutos": 30}}"#,
+                "[1800]",
+            ),
+        ] {
+            let config = TempDir::new("sonda-config");
+            std::fs::create_dir_all(config.0.join("vasak-calendar")).unwrap();
+            std::fs::write(
+                config.0.join("vasak-calendar/preferencias.json"),
+                preferences,
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store_api::tests::sonda_de_escritura_local",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("XDG_CONFIG_HOME", &config.0)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            for step in ["crear", "editar"] {
+                assert!(
+                    stdout.contains(&format!("SONDA {step}={expected}")),
+                    "{preferences}: {stdout}"
+                );
+            }
+        }
+    }
 
     fn account(id: &str, needs_reauth: bool) -> broker::Account {
         broker::Account {

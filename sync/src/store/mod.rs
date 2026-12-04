@@ -49,6 +49,7 @@ pub mod pgp_key;
 pub mod pgp_peer;
 pub mod queue;
 pub mod readers;
+pub mod reminder_snooze;
 pub mod smime_key;
 pub mod snooze;
 
@@ -638,7 +639,7 @@ mod tests {
             .connection()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
     }
 
     /// 0700 la carpeta y 0600 los tres archivos, y otra vez en cada apertura si

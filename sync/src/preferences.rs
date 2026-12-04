@@ -96,6 +96,90 @@ pub fn parse(raw: &str) -> Preferences {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// Las preferencias del calendario (vasak-calendar#11)
+// ---------------------------------------------------------------------------
+
+/// El aviso por defecto de un evento sin `VALARM`: si está activo y cuántos
+/// minutos antes.
+///
+/// El valor de producto por omisión es **activo, 15 minutos antes** (de los
+/// eventos con hora; los de todo el día nunca lo reciben). Un archivo que no
+/// está, uno ilegible o un campo que falta caen acá, igual que el del correo:
+/// un evento sin aviso es peor que uno con el aviso de siempre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct DefaultReminderPreference {
+    #[serde(default = "default_reminder_active", rename = "activo")]
+    pub active: bool,
+    #[serde(default = "default_reminder_minutes", rename = "minutos")]
+    pub minutes: u32,
+}
+
+fn default_reminder_active() -> bool {
+    true
+}
+
+fn default_reminder_minutes() -> u32 {
+    15
+}
+
+impl Default for DefaultReminderPreference {
+    fn default() -> Self {
+        Self {
+            active: default_reminder_active(),
+            minutes: default_reminder_minutes(),
+        }
+    }
+}
+
+impl DefaultReminderPreference {
+    /// Cuántos segundos antes del comienzo dispara el aviso por defecto, o `None`
+    /// si está apagado. Es lo que espera `ExpansionLimits::default_reminder`.
+    pub fn offset_seconds(&self) -> Option<i64> {
+        self.active.then(|| i64::from(self.minutes) * 60)
+    }
+}
+
+/// Lo que la ventana del calendario guarda y este servicio mira. Como en el
+/// correo, los campos que no se conozcan se ignoran.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct CalendarPreferences {
+    #[serde(default, rename = "recordatorio_por_defecto")]
+    pub default_reminder: DefaultReminderPreference,
+}
+
+/// Dónde vive el archivo de preferencias del calendario: igual que el del
+/// correo pero bajo `vasak-calendar`.
+pub fn calendar_file_path() -> Option<PathBuf> {
+    calendar_file_path_under(dirs::config_dir())
+}
+
+fn calendar_file_path_under(base: Option<PathBuf>) -> Option<PathBuf> {
+    crate::xdg::path_under(base, "vasak-calendar/preferencias.json")
+}
+
+/// El aviso por defecto configurado ahora mismo, en segundos antes del comienzo,
+/// o `None` si está apagado. Se lee cada vez que hace falta —una vez por ronda de
+/// sincronización— para que un cambio valga sin reiniciar la sesión.
+pub fn calendar_default_reminder() -> Option<i64> {
+    calendar_preferences().default_reminder.offset_seconds()
+}
+
+fn calendar_preferences() -> CalendarPreferences {
+    let Some(path) = calendar_file_path() else {
+        return CalendarPreferences::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return CalendarPreferences::default();
+    };
+    parse_calendar(&raw)
+}
+
+/// Lo mismo, a partir del texto. Aparte para poder probarlo sin tocar el disco.
+pub fn parse_calendar(raw: &str) -> CalendarPreferences {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +294,102 @@ mod tests {
             parse(r#"{"notification_detail": "sender"}"#).notification_detail,
             NotificationDetail::Account
         );
+    }
+
+    // -- El calendario (vasak-calendar#11) ------------------------------------
+
+    fn reminder_offset(raw: &str) -> Option<i64> {
+        parse_calendar(raw).default_reminder.offset_seconds()
+    }
+
+    #[test]
+    fn el_calendario_sin_archivo_o_vacio_avisa_quince_minutos_antes() {
+        assert_eq!(reminder_offset("{}"), Some(900));
+        assert_eq!(reminder_offset(""), Some(900));
+        assert_eq!(
+            reminder_offset(r#"{"recordatorio_por_defecto":{}}"#),
+            Some(900)
+        );
+        assert_eq!(
+            CalendarPreferences::default().default_reminder,
+            DefaultReminderPreference {
+                active: true,
+                minutes: 15
+            }
+        );
+    }
+
+    #[test]
+    fn el_calendario_apaga_el_aviso_por_defecto() {
+        assert_eq!(
+            reminder_offset(r#"{"recordatorio_por_defecto":{"activo":false}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn el_calendario_lee_los_minutos_y_sigue_activo() {
+        assert_eq!(
+            reminder_offset(r#"{"recordatorio_por_defecto":{"minutos":30}}"#),
+            Some(1800)
+        );
+        assert_eq!(
+            reminder_offset(r#"{"recordatorio_por_defecto":{"activo":true,"minutos":5}}"#),
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn el_calendario_con_json_roto_o_campos_raros_cae_al_default() {
+        for raw in [
+            "no es json",
+            r#"{"recordatorio_por_defecto":"mucho"}"#,
+            r#"{"recordatorio_por_defecto":{"minutos":"muchos"}}"#,
+            r#"{"recordatorio_por_defecto":{"activo":"si"}}"#,
+            r#"{"recordatorio_por_defecto":{"minutos":-5}}"#,
+        ] {
+            assert_eq!(reminder_offset(raw), Some(900), "{raw}");
+        }
+    }
+
+    #[test]
+    fn el_calendario_ignora_los_campos_ajenos_de_la_ventana() {
+        assert_eq!(
+            reminder_offset(
+                r#"{"vista":"semana","otra":{"x":1},
+                    "recordatorio_por_defecto":{"minutos":10,"sonido":"campana"}}"#
+            ),
+            Some(600)
+        );
+    }
+
+    #[test]
+    fn el_archivo_del_calendario_usa_el_directorio_de_configuracion_del_sistema() {
+        assert_eq!(
+            calendar_file_path(),
+            calendar_file_path_under(dirs::config_dir())
+        );
+    }
+
+    #[test]
+    fn el_archivo_del_calendario_cuelga_de_vasak_calendar() {
+        assert_eq!(
+            calendar_file_path_under(Some(PathBuf::from("/home/pato/.config"))),
+            Some(PathBuf::from(
+                "/home/pato/.config/vasak-calendar/preferencias.json"
+            ))
+        );
+    }
+
+    #[test]
+    fn una_base_relativa_no_da_archivo_del_calendario() {
+        for relative in ["", "config", "./config", "../config"] {
+            assert_eq!(
+                calendar_file_path_under(Some(PathBuf::from(relative))),
+                None,
+                "{relative:?}"
+            );
+        }
+        assert_eq!(calendar_file_path_under(None), None);
     }
 }

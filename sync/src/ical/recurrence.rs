@@ -95,6 +95,15 @@ pub struct ExpansionLimits {
     /// año de una anual, un mes de una mensual— antes de devolver la primera.
     /// Una regla que puede pasarlo no se interpreta ([`dates_per_period`]).
     pub max_dates_per_period: u64,
+    /// El aviso por defecto para un evento con hora que **no trae ningún
+    /// `VALARM`** (`vasak-calendar#11`): cuántos segundos **antes** del comienzo
+    /// se sintetiza un recordatorio `DISPLAY`. `None` lo apaga; un evento de todo
+    /// el día nunca lo recibe. No es un tope sino una preferencia, pero viaja acá
+    /// porque es lo que ya se hilvana hasta [`alarms_for`], el único punto que
+    /// sabe si un `VEVENT` tenía o no su propia alarma. Sólo lo mira la
+    /// materialización (los recordatorios guardados); el detalle de un evento
+    /// lista sus `VALARM` reales por otro camino y no lo ve.
+    pub default_reminder: Option<i64>,
 }
 
 impl ExpansionLimits {
@@ -107,6 +116,9 @@ impl ExpansionLimits {
         max_shift_seconds: 366 * 86_400,
         max_time: StdDuration::from_millis(250),
         max_dates_per_period: 10_000,
+        // 15 minutos antes, el valor de producto por omisión. La preferencia de
+        // `vasak-calendar` lo cambia o lo apaga en el camino del sync.
+        default_reminder: Some(15 * 60),
     };
 }
 
@@ -205,6 +217,11 @@ struct Instance {
     span: Span,
     summary: String,
     cancelled: bool,
+    /// Si el `VEVENT` traía algún `VALARM`, aunque ninguno se pudiera leer. El
+    /// aviso por defecto mira esto, no `alarms`: un `VALARM` con `TRIGGER`
+    /// ilegible se filtra al parsear y dejaría `alarms` vacío, pero el evento
+    /// igual trae su alarma y no debe recibir el default.
+    had_alarms: bool,
     alarms: Vec<AlarmSpec>,
 }
 
@@ -362,6 +379,7 @@ fn instance_of(component: &Component, document: &Document, limits: &ExpansionLim
         cancelled: component
             .value("STATUS")
             .is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED")),
+        had_alarms: component.children.iter().any(|c| c.name == "VALARM"),
         alarms: component
             .children
             .iter()
@@ -1044,7 +1062,15 @@ impl EventSeries {
                 all_day: b.all_day,
                 title: b.title,
                 alarms: if with_alarms {
-                    alarms_for(b.source, b.start, b.end, rid, self.first_rid())
+                    alarms_for(
+                        b.source,
+                        b.start,
+                        b.end,
+                        b.all_day,
+                        rid,
+                        self.first_rid(),
+                        limits.default_reminder,
+                    )
                 } else {
                     Vec::new()
                 },
@@ -1082,13 +1108,34 @@ impl EventSeries {
 
 /// Los recordatorios de una vez. Uno con instante fijo es de la serie, no de
 /// cada vez: va sólo con la primera, o con la excepción que lo trae.
+///
+/// Un `VEVENT` **con hora y sin ningún `VALARM`** recibe el aviso por defecto
+/// (`default`, segundos antes del comienzo) si está activo (`vasak-calendar#11`):
+/// se mira `source.had_alarms` —si el `VEVENT` traía algún `VALARM`— y no
+/// `source.alarms` ni los instantes que quedan. Así un `VALARM` con disparo
+/// absoluto, que sólo cuelga de la primera vez, no hace parecer «sin alarma» a
+/// las demás, y un `VALARM` con `TRIGGER` ilegible —que se filtra al parsear y
+/// dejaría `alarms` vacío— tampoco: ninguno recibe un default que avisaría
+/// doble. Un evento de todo el día no lo recibe.
 fn alarms_for(
     source: &Instance,
     start: i64,
     end: i64,
+    all_day: bool,
     rid: i64,
     first: Option<i64>,
+    default: Option<i64>,
 ) -> Vec<AlarmInstance> {
+    if !source.had_alarms {
+        return match default {
+            Some(offset) if !all_day => vec![AlarmInstance {
+                position: 0,
+                at: start.saturating_sub(offset),
+                action: "DISPLAY".to_string(),
+            }],
+            _ => Vec::new(),
+        };
+    }
     source
         .alarms
         .iter()
@@ -1919,5 +1966,132 @@ mod tests {
             )
         });
         assert!(e.truncated, "el plazo tenía que cortar la expansión");
+    }
+
+    fn alarm_times(e: &Expansion) -> Vec<Vec<(String, i64)>> {
+        e.occurrences
+            .iter()
+            .map(|o| o.alarms.iter().map(|a| (a.action.clone(), a.at)).collect())
+            .collect()
+    }
+
+    fn materialize_all(s: &EventSeries, limits: &ExpansionLimits) -> Expansion {
+        s.materialize(
+            at("2026-01-01T00:00:00Z"),
+            at("2027-01-01T00:00:00Z"),
+            limits,
+        )
+    }
+
+    /// `vasak-calendar#11`: un evento con hora y sin `VALARM` recibe un único
+    /// aviso `DISPLAY` 15 minutos antes del comienzo.
+    #[test]
+    fn un_evento_con_hora_sin_valarm_recibe_el_aviso_por_defecto() {
+        let s = series(&event(
+            "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n",
+        ));
+        let e = materialize_all(&s, &ExpansionLimits::DEFAULT);
+        assert_eq!(
+            alarm_times(&e),
+            vec![vec![("DISPLAY".to_string(), at("2026-01-05T09:45:00Z"))]]
+        );
+    }
+
+    /// Un evento de todo el día no recibe aviso por defecto.
+    #[test]
+    fn un_evento_de_todo_el_dia_sin_valarm_no_recibe_aviso() {
+        let s = series(&event("DTSTART;VALUE=DATE:20260105\r\n"));
+        let e = materialize_all(&s, &ExpansionLimits::DEFAULT);
+        assert!(e.occurrences[0].all_day);
+        assert!(e.occurrences[0].alarms.is_empty());
+    }
+
+    /// Con al menos un `VALARM` —aunque sea de correo— el evento no recibe el
+    /// aviso por defecto: se queda con el suyo, sin duplicar.
+    #[test]
+    fn un_evento_con_valarm_no_recibe_el_aviso_por_defecto() {
+        let display = series(&event(
+            "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n",
+        ));
+        let e = materialize_all(&display, &ExpansionLimits::DEFAULT);
+        assert_eq!(
+            alarm_times(&e),
+            vec![vec![("DISPLAY".to_string(), at("2026-01-05T09:55:00Z"))]]
+        );
+
+        let email = series(&event(
+            "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n\
+             BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT1H\r\nEND:VALARM\r\n",
+        ));
+        let e = materialize_all(&email, &ExpansionLimits::DEFAULT);
+        assert_eq!(
+            alarm_times(&e),
+            vec![vec![("EMAIL".to_string(), at("2026-01-05T09:00:00Z"))]]
+        );
+    }
+
+    /// Un `VALARM` con `TRIGGER` ilegible se filtra al parsear y no deja alarmas
+    /// legibles, pero el evento sí trae su alarma: no recibe el aviso por defecto
+    /// (avisaría doble), ni en un evento suelto ni en cada vez de una serie.
+    #[test]
+    fn un_valarm_ilegible_no_dispara_el_aviso_por_defecto() {
+        for recurrence in ["", "RRULE:FREQ=WEEKLY;COUNT=3\r\n"] {
+            let s = series(&event(&format!(
+                "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n{recurrence}\
+                 BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:basura\r\nEND:VALARM\r\n"
+            )));
+            let e = materialize_all(&s, &ExpansionLimits::DEFAULT);
+            assert!(!e.occurrences.is_empty());
+            assert!(
+                e.occurrences.iter().all(|o| o.alarms.is_empty()),
+                "{recurrence:?}: {:?}",
+                alarm_times(&e)
+            );
+        }
+    }
+
+    /// Una serie con una alarma de disparo absoluto (sólo cuelga de la primera
+    /// vez) no le mete el aviso por defecto a las demás: se mira lo que el
+    /// `VEVENT` trae, no lo que queda en cada instancia.
+    #[test]
+    fn una_serie_con_alarma_absoluta_no_suma_el_aviso_a_las_demas() {
+        let s = series(&event(
+            "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n\
+             RRULE:FREQ=WEEKLY;COUNT=3\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\n\
+             TRIGGER;VALUE=DATE-TIME:20260105T080000Z\r\nEND:VALARM\r\n",
+        ));
+        let e = materialize_all(&s, &ExpansionLimits::DEFAULT);
+        let total: usize = e.occurrences.iter().map(|o| o.alarms.len()).sum();
+        assert_eq!(total, 1, "{:?}", alarm_times(&e));
+    }
+
+    /// Con el aviso por defecto apagado (`None`) no se sintetiza nada.
+    #[test]
+    fn con_el_aviso_por_defecto_apagado_no_se_sintetiza_nada() {
+        let s = series(&event(
+            "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n",
+        ));
+        let limits = ExpansionLimits {
+            default_reminder: None,
+            ..ExpansionLimits::DEFAULT
+        };
+        let e = materialize_all(&s, &limits);
+        assert!(e.occurrences[0].alarms.is_empty());
+    }
+
+    /// El adelanto del aviso por defecto es el configurado, no 15 fijo.
+    #[test]
+    fn el_aviso_por_defecto_usa_los_minutos_configurados() {
+        let s = series(&event(
+            "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n",
+        ));
+        let limits = ExpansionLimits {
+            default_reminder: Some(60 * 60),
+            ..ExpansionLimits::DEFAULT
+        };
+        let e = materialize_all(&s, &limits);
+        assert_eq!(e.occurrences[0].alarms[0].at, at("2026-01-05T09:00:00Z"));
     }
 }

@@ -515,6 +515,20 @@ fn is_http_url(value: &str) -> bool {
     Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
+/// Si una URL es de las que el botón «Unirse» de un recordatorio puede abrir:
+/// `http`/`https` **y** host de un dominio de videollamada conocido.
+///
+/// [`meeting_url`] ya devuelve sólo URLs que pasan este filtro, así que lo que
+/// viaja en `DueReminder.meeting_url` es seguro; esto es la segunda puerta,
+/// junto al `xdg-open`, para no abrir nunca un esquema o un host arbitrario que
+/// el emisor del iCalendar haya metido —la misma razón por la que el filtro de
+/// origen existe—. Se reusa el mismo parser WHATWG y la misma allowlist.
+pub fn is_meeting_url(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(is_known_host)
+    })
+}
+
 /// La primera URL `http`/`https` del texto cuyo host es de un dominio conocido.
 ///
 /// El host se saca con el crate `url` (WHATWG), no a mano, por lo mismo que
@@ -1518,5 +1532,30 @@ mod tests {
     fn una_barra_invertida_tras_el_dominio_conocido_deja_el_host_conocido() {
         let event = event_with("LOCATION:https://zoom.us\\@evil.com/sala\r\n");
         assert_eq!(meeting_url(&event), "https://zoom.us\\@evil.com/sala");
+    }
+
+    /// La segunda puerta del botón «Unirse»: `http`/`https` y host conocido,
+    /// incluso para lo que `CONFERENCE` deja pasar de cualquier dominio.
+    #[test]
+    fn is_meeting_url_acepta_solo_http_de_hosts_conocidos() {
+        for ok in [
+            "https://meet.jit.si/sala",
+            "http://zoom.us/j/1",
+            "https://eu.zoom.us/j/1",
+        ] {
+            assert!(is_meeting_url(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://meet.jit.si/x",
+            "https://talk.example.org/call/abc",
+            "https://notzoom.us/j/1",
+            "https://zoom.us.evil.example/j/1",
+            "meet.jit.si/sala",
+        ] {
+            assert!(!is_meeting_url(bad), "{bad}");
+        }
     }
 }
