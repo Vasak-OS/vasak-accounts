@@ -67,6 +67,11 @@ pub const SHIFT_BATCH_ROWS: usize = 100;
 /// La clave de `store_meta` donde vive la ventana.
 const WINDOW_KEY: &str = "calendar.window";
 
+/// La clave de `store_meta` con el aviso por defecto (`vasak-calendar#11`) que
+/// ya se aplicó a lo que está guardado: los segundos antes del comienzo, o vacío
+/// si estaba apagado. Sirve para re-derivar sólo cuando la preferencia cambió.
+const DEFAULT_REMINDER_KEY: &str = "calendar.default_reminder";
+
 /// El rango de las ocurrencias guardadas de las series, en segundos UTC:
 /// `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -783,6 +788,116 @@ impl Store {
         read_window(&self.connection)
     }
 
+    /// Re-deriva las alarmas por defecto (`vasak-calendar#11`) de todo lo
+    /// guardado cuando la preferencia cambió desde la última vez que se aplicó.
+    ///
+    /// El sync es incremental: un evento cuyo `ETag`/`CTag` no cambió no se
+    /// vuelve a bajar ni a re-expandir, así que cambiar «el aviso por defecto» en
+    /// la ventana no tocaría sus alarmas ya materializadas hasta que el evento
+    /// cambie en el servidor —que puede no pasar nunca—. Esto cierra esa brecha:
+    /// compara la preferencia de ahora contra la última aplicada (en
+    /// `store_meta`); si cambió, re-deriva cada evento desde su iCal guardado con
+    /// los límites nuevos y reescribe sus ocurrencias y alarmas por el mismo
+    /// camino que el sync ([`upsert_object`], que preserva los pospuestos
+    /// activos). Un evento con su propio `VALARM` no recibe el aviso por defecto
+    /// (lo decide `had_alarms` en la expansión), así que re-derivarlo no le
+    /// agrega ni le saca nada.
+    ///
+    /// Devuelve cuántos eventos se re-derivaron (0 si la preferencia no cambió,
+    /// si todavía no hay nada guardado, o si el resultado pasaría
+    /// `max_account_alarms` —ver abajo—).
+    ///
+    /// **El tope de alarmas por cuenta**: encender el aviso por defecto agrega una
+    /// alarma a cada ocurrencia con hora sin `VALARM`, **encima** de las de los
+    /// eventos con `VALARM` propio que ya gastaron su presupuesto, así que el total
+    /// sí puede crecer y pasar `max_account_alarms` (un full-sync cortaría con
+    /// `AccountTooLarge`; este camino tiene que cortar igual). Si el resultado
+    /// pasaría el tope, se descarta la re-derivación (rollback) y sólo se deja la
+    /// marca al día —así no se reintenta cada vuelta—: las alarmas viejas quedan
+    /// como estaban, acotadas al tope. Las ventanas no cambian, así que las
+    /// ocurrencias no crecen; sólo las alarmas.
+    ///
+    /// shortcut: reconcilia todo en una transacción y re-deriva también los
+    /// eventos con `VALARM` propio (que no cambian). Para un calendario enorme
+    /// convendría lotear con un cursor y saltar los que traen `VALARM`; subir si
+    /// una vuelta se queda sin tiempo acá.
+    pub fn reconcile_default_reminders(
+        &mut self,
+        limits: &ExpansionLimits,
+        max_account_alarms: u64,
+    ) -> Result<usize, StoreError> {
+        let desired = encode_default_reminder(limits.default_reminder);
+        if read_default_reminder(&self.connection)?.as_deref() == Some(desired.as_str()) {
+            return Ok(0);
+        }
+        // Sin ventana guardada no hay eventos expandidos que reconciliar: se deja
+        // la marca al día y el primer sync de verdad materializa con el valor
+        // nuevo, sin re-derivar nada después.
+        let Some(window) = read_window(&self.connection)? else {
+            write_default_reminder(&self.connection, &desired)?;
+            return Ok(0);
+        };
+
+        let transaction = self.connection.transaction().map_err(classify)?;
+        let objects: Vec<(i64, String, Option<String>, String)> = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT calendar_id, href, etag, raw_ical FROM calendar_objects
+                      WHERE component = 'VEVENT' ORDER BY id",
+                )
+                .map_err(classify)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(classify)?;
+            rows.collect::<Result<_, _>>().map_err(classify)?
+        };
+
+        let at = now_text();
+        let mut count = 0usize;
+        for (calendar_id, href, etag, raw_ical) in objects {
+            let (index, occurrences) = derive_with_occurrences(&raw_ical, window, limits);
+            let row = ObjectRow {
+                href,
+                etag,
+                raw_ical,
+                index,
+                occurrences,
+            };
+            upsert_object(&transaction, calendar_id, &row, &at)?;
+            count += 1;
+        }
+
+        // Si la re-derivación pasaría el tope de alarmas de la cuenta, no se
+        // escribe: se descarta todo (rollback al soltar la transacción) y la marca
+        // se deja al día aparte, para no reintentar en cada vuelta. Mismo corte que
+        // haría un full-sync (`AccountTooLarge`), que es el único otro camino que
+        // escribe alarmas.
+        if count > 0 {
+            let total: i64 = transaction
+                .query_row("SELECT count(*) FROM alarms", [], |r| r.get(0))
+                .map_err(classify)?;
+            if total as u64 > max_account_alarms {
+                drop(transaction);
+                write_default_reminder(&self.connection, &desired)?;
+                return Ok(0);
+            }
+        }
+
+        write_default_reminder(&transaction, &desired)?;
+        // Sólo se avisa —y se despierta al planificador de recordatorios— si
+        // hubo algo que reescribir; un calendario sin eventos sólo mueve la marca.
+        let generation = (count > 0)
+            .then(|| bump_generation(&transaction, CALENDAR_AREA))
+            .transpose()?;
+        transaction.commit().map_err(classify)?;
+        if let Some(generation) = generation {
+            self.note_change(CALENDAR_AREA, generation);
+        }
+        Ok(count)
+    }
+
     /// Escribe un lote en **una** transacción, y con el último, dónde quedó el
     /// calendario. Como `apply_contacts`: el calendario tiene que estar en esta
     /// base con el mismo `id` y dirección (si no, `Err(Missing)`), un objeto
@@ -1269,6 +1384,38 @@ fn write_window(connection: &rusqlite::Connection, window: Window) -> Result<(),
             "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             rusqlite::params![WINDOW_KEY, window.encode()],
+        )
+        .map(|_| ())
+        .map_err(classify)
+}
+
+/// Cómo se guarda el aviso por defecto ya aplicado: los segundos antes del
+/// comienzo, o la cadena vacía si estaba apagado. Es lo que se compara contra la
+/// preferencia de ahora para decidir si hay que re-derivar.
+fn encode_default_reminder(offset: Option<i64>) -> String {
+    offset.map(|o| o.to_string()).unwrap_or_default()
+}
+
+fn read_default_reminder(connection: &rusqlite::Connection) -> Result<Option<String>, StoreError> {
+    connection
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = ?1",
+            [DEFAULT_REMINDER_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(classify)
+}
+
+fn write_default_reminder(
+    connection: &rusqlite::Connection,
+    value: &str,
+) -> Result<(), StoreError> {
+    connection
+        .execute(
+            "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![DEFAULT_REMINDER_KEY, value],
         )
         .map(|_| ())
         .map_err(classify)
@@ -2331,5 +2478,327 @@ pub(crate) mod tests {
         // El calendario no se borró: borrarlo se habría llevado «b» por la
         // cascada.
         assert_eq!(count(&store, "SELECT count(*) FROM calendars"), 1);
+    }
+
+    // --- `reconcile_default_reminders` (vasak-accounts#175) ---
+
+    fn limits_with(default_reminder: Option<i64>) -> ExpansionLimits {
+        ExpansionLimits {
+            default_reminder,
+            ..ExpansionLimits::DEFAULT
+        }
+    }
+
+    fn timed(uid: &str, start: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{uid}\r\n\
+             DTSTART:{start}\r\nDURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    fn all_day(uid: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{uid}\r\n\
+             DTSTART;VALUE=DATE:20260926\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    /// Guarda `events` (href, iCal) expandidos con `limits`, como lo haría un
+    /// sync, y deja la marca del aviso por defecto en ese valor.
+    fn seeded(
+        temp: &TempDir,
+        events: &[(&str, String)],
+        limits: &ExpansionLimits,
+    ) -> (Store, StoredCalendar) {
+        let mut store = open_store(temp);
+        let cal = calendar(&mut store, "https://x/c/");
+        let w = window();
+        let ops: Vec<ObjectOp> = events
+            .iter()
+            .map(|(href, raw)| {
+                let (index, occurrences) = derive_with_occurrences(raw, w, limits);
+                ObjectOp::Upsert(Box::new(ObjectRow {
+                    href: (*href).into(),
+                    etag: Some("\"1\"".into()),
+                    raw_ical: raw.clone(),
+                    index,
+                    occurrences,
+                }))
+            })
+            .collect();
+        store
+            .apply_calendar_objects(&cal, &ops, w, None, CalendarRoom::UNLIMITED)
+            .unwrap();
+        write_default_reminder(
+            store.connection(),
+            &encode_default_reminder(limits.default_reminder),
+        )
+        .unwrap();
+        (store, cal)
+    }
+
+    /// Cuántos segundos antes del comienzo suena cada alarma, ordenadas.
+    fn lead_times(store: &Store) -> Vec<i64> {
+        let mut statement = store
+            .connection()
+            .prepare(
+                "SELECT o.starts_at - a.fires_at FROM alarms a
+                   JOIN occurrences o USING (object_id, recurrence_id)
+                  ORDER BY o.starts_at, a.position",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn calendar_generation(store: &Store) -> u64 {
+        super::super::read_generation(store.connection(), CALENDAR_AREA).unwrap()
+    }
+
+    #[test]
+    fn cambiar_los_minutos_del_aviso_por_defecto_mueve_la_alarma_de_cada_ocurrencia() {
+        let temp = TempDir::new("cal-recon-minutos");
+        let events = [("https://x/c/a.ics", weekly_no_alarm("a"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        let before = lead_times(&store);
+        assert!(before.len() > 1 && before.iter().all(|&s| s == 900));
+
+        let rederived = store
+            .reconcile_default_reminders(&limits_with(Some(1800)), u64::MAX)
+            .unwrap();
+
+        assert!(rederived > 0);
+        let after = lead_times(&store);
+        assert_eq!(after.len(), before.len());
+        assert!(after.iter().all(|&s| s == 1800), "{after:?}");
+    }
+
+    /// Una serie semanal con hora y sin `VALARM`.
+    fn weekly_no_alarm(uid: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{uid}\r\n\
+             DTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    #[test]
+    fn apagar_el_aviso_por_defecto_borra_las_alarmas_de_los_eventos_sin_valarm() {
+        let temp = TempDir::new("cal-recon-apagar");
+        let events = [("https://x/c/a.ics", timed("a", "20260926T100000Z"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        assert_eq!(lead_times(&store), vec![900]);
+
+        store
+            .reconcile_default_reminders(&limits_with(None), u64::MAX)
+            .unwrap();
+
+        assert!(lead_times(&store).is_empty());
+        assert_eq!(count(&store, "SELECT count(*) FROM occurrences"), 1);
+    }
+
+    #[test]
+    fn encender_el_aviso_por_defecto_agrega_la_alarma_a_los_eventos_con_hora_sin_valarm() {
+        let temp = TempDir::new("cal-recon-encender");
+        let events = [("https://x/c/a.ics", timed("a", "20260926T100000Z"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(None));
+        assert!(lead_times(&store).is_empty());
+
+        store
+            .reconcile_default_reminders(&limits_with(Some(600)), u64::MAX)
+            .unwrap();
+
+        assert_eq!(lead_times(&store), vec![600]);
+    }
+
+    #[test]
+    fn un_evento_con_su_propio_valarm_no_cambia_al_reconciliar() {
+        let temp = TempDir::new("cal-recon-propio");
+        let events = [("https://x/c/a.ics", weekly("a", "20260105T090000Z"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        let before = lead_times(&store);
+        assert!(before.iter().all(|&s| s == 600), "trae TRIGGER:-PT10M");
+
+        store
+            .reconcile_default_reminders(&limits_with(Some(1800)), u64::MAX)
+            .unwrap();
+        assert_eq!(lead_times(&store), before);
+
+        store
+            .reconcile_default_reminders(&limits_with(None), u64::MAX)
+            .unwrap();
+        assert_eq!(lead_times(&store), before);
+    }
+
+    #[test]
+    fn un_evento_de_todo_el_dia_nunca_recibe_el_aviso_por_defecto() {
+        let temp = TempDir::new("cal-recon-todo-el-dia");
+        let events = [("https://x/c/a.ics", all_day("a"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(None));
+
+        store
+            .reconcile_default_reminders(&limits_with(Some(900)), u64::MAX)
+            .unwrap();
+
+        assert_eq!(count(&store, "SELECT count(*) FROM occurrences"), 1);
+        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), 0);
+    }
+
+    #[test]
+    fn reconciliar_con_la_misma_preferencia_no_reescribe_nada() {
+        let temp = TempDir::new("cal-recon-noop");
+        let events = [("https://x/c/a.ics", timed("a", "20260926T100000Z"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        let generation = calendar_generation(&store);
+
+        // La marca ya dice 900: nada que hacer.
+        assert_eq!(
+            store
+                .reconcile_default_reminders(&limits_with(Some(900)), u64::MAX)
+                .unwrap(),
+            0
+        );
+        assert_eq!(calendar_generation(&store), generation);
+
+        // Cambia una vez, y la segunda llamada seguida con lo mismo es no-op.
+        assert!(
+            store
+                .reconcile_default_reminders(&limits_with(Some(1800)), u64::MAX)
+                .unwrap()
+                > 0
+        );
+        let after_change = calendar_generation(&store);
+        assert!(after_change > generation);
+        assert_eq!(
+            store
+                .reconcile_default_reminders(&limits_with(Some(1800)), u64::MAX)
+                .unwrap(),
+            0
+        );
+        assert_eq!(calendar_generation(&store), after_change);
+    }
+
+    #[test]
+    fn el_pospuesto_activo_sobrevive_a_reconciliar_el_aviso_por_defecto() {
+        let temp = TempDir::new("cal-recon-pospuesto");
+        let events = [("https://x/c/a.ics", weekly_no_alarm("a"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        let recurrence_id: i64 = store
+            .connection()
+            .query_row(
+                "SELECT recurrence_id FROM occurrences ORDER BY starts_at LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        store
+            .snooze_reminder(1, recurrence_id, 0, at("2026-01-05T09:30:00Z"), 1)
+            .unwrap();
+
+        store
+            .reconcile_default_reminders(&limits_with(Some(1800)), u64::MAX)
+            .unwrap();
+
+        let kept: (i64, i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT recurrence_id, fires_at, created_at FROM reminder_snoozes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (recurrence_id, at("2026-01-05T09:30:00Z"), 1));
+    }
+
+    #[test]
+    fn sin_ventana_guardada_solo_deja_la_marca_y_despues_es_no_op() {
+        let temp = TempDir::new("cal-recon-sin-ventana");
+        let mut store = open_store(&temp);
+        assert_eq!(store.calendar_window().unwrap(), None);
+
+        assert_eq!(
+            store
+                .reconcile_default_reminders(&limits_with(Some(900)), u64::MAX)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            read_default_reminder(store.connection())
+                .unwrap()
+                .as_deref(),
+            Some("900")
+        );
+        assert_eq!(calendar_generation(&store), 0);
+
+        // Con la marca ya puesta, aunque ahora haya eventos, el mismo valor no
+        // dispara nada.
+        let w = window();
+        let cal = calendar(&mut store, "https://x/c/");
+        let (index, occurrences) =
+            derive_with_occurrences(&timed("a", "20260926T100000Z"), w, &limits_with(Some(900)));
+        store
+            .apply_calendar_objects(
+                &cal,
+                &[ObjectOp::Upsert(Box::new(ObjectRow {
+                    href: "https://x/c/a.ics".into(),
+                    etag: None,
+                    raw_ical: timed("a", "20260926T100000Z"),
+                    index,
+                    occurrences,
+                }))],
+                w,
+                None,
+                CalendarRoom::UNLIMITED,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .reconcile_default_reminders(&limits_with(Some(900)), u64::MAX)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn si_reconciliar_pasa_el_tope_de_alarmas_se_descarta_y_no_se_reintenta() {
+        let temp = TempDir::new("cal-recon-tope");
+        let events = [
+            // Con VALARM propio: ya aporta alarmas.
+            ("https://x/c/a.ics", weekly("a", "20260105T090000Z")),
+            // Con hora y sin VALARM: encender el default le sumaría una.
+            ("https://x/c/b.ics", timed("b", "20260926T100000Z")),
+        ];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(None));
+        let before = count(&store, "SELECT count(*) FROM alarms");
+        assert!(before > 1);
+        let generation = calendar_generation(&store);
+        // Con el default encendido el total sería `before + 1`: pasa el tope.
+        let cap = before as u64;
+
+        let rederived = store
+            .reconcile_default_reminders(&limits_with(Some(900)), cap)
+            .unwrap();
+
+        assert_eq!(rederived, 0, "se rechaza la re-derivación");
+        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), before);
+        assert_eq!(calendar_generation(&store), generation);
+        // La marca quedó al día: no se reintenta en la próxima vuelta, ni
+        // siquiera con un tope que ahora alcanzaría.
+        assert_eq!(
+            read_default_reminder(store.connection())
+                .unwrap()
+                .as_deref(),
+            Some("900")
+        );
+        assert_eq!(
+            store
+                .reconcile_default_reminders(&limits_with(Some(900)), u64::MAX)
+                .unwrap(),
+            0
+        );
+        assert_eq!(count(&store, "SELECT count(*) FROM alarms"), before);
     }
 }
