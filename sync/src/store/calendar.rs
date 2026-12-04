@@ -1149,6 +1149,16 @@ impl Store {
             // Los recordatorios se van con sus ocurrencias, por la cascada:
             // se cuentan antes y después.
             net_alarms -= alarms_of(&transaction, shift.id)?;
+            // En un reemplazo total (una serie recortada) hay que preservar los
+            // pospuestos de las ocurrencias que sobreviven, como en
+            // `upsert_object`: la cascada se los lleva al borrar (`#11`). El otro
+            // caso sólo borra las ocurrencias fuera de la ventana, que se van de
+            // verdad con sus pospuestos.
+            let snoozes = if shift.replace_all {
+                super::reminder_snooze::saved_for(&transaction, shift.id)?
+            } else {
+                Vec::new()
+            };
             let removed = if shift.replace_all {
                 transaction
                     .prepare_cached("DELETE FROM occurrences WHERE object_id = ?1")
@@ -1179,6 +1189,26 @@ impl Store {
                 insert_occurrence(&transaction, shift.id, shift.calendar_id, occurrence)?;
                 net += 1;
                 changed = true;
+            }
+            if !snoozes.is_empty() {
+                let surviving: std::collections::HashSet<i64> = shift
+                    .added
+                    .iter()
+                    .take(room_here)
+                    .map(|o| o.recurrence_id)
+                    .collect();
+                for (recurrence_id, position, fires_at, created_at) in snoozes {
+                    if surviving.contains(&recurrence_id) {
+                        super::reminder_snooze::upsert(
+                            &transaction,
+                            shift.id,
+                            recurrence_id,
+                            position,
+                            fires_at,
+                            created_at,
+                        )?;
+                    }
+                }
             }
             net_alarms += alarms_of(&transaction, shift.id)?;
             transaction
@@ -2055,6 +2085,77 @@ pub(crate) mod tests {
             CalendarApplied::Written { net_alarms, .. } if net_alarms == (added - before) as i64
         ));
         assert_eq!(store.alarm_count().unwrap(), added);
+    }
+
+    /// `vasak-calendar#11`: el corrimiento de una serie recortada (`replace_all`)
+    /// borra y reinserta todas las ocurrencias; el pospuesto de una que sigue en
+    /// la nueva ventana tiene que sobrevivir a la cascada.
+    #[test]
+    fn un_pospuesto_sobrevive_al_corrimiento_de_una_serie_recortada() {
+        let temp = TempDir::new("cal-pospuesto-corrimiento");
+        let mut store = open_store(&temp);
+        let cal = calendar(&mut store, "https://x/c/");
+        let later = Window::around(Utc.with_ymd_and_hms(2026, 10, 6, 15, 0, 0).unwrap());
+        let small = ExpansionLimits {
+            max_occurrences: 10,
+            ..ExpansionLimits::DEFAULT
+        };
+        let (index, occurrences) = derive_with_occurrences(daily_with_alarms(), later, &small);
+        assert_eq!(index.expansion, ExpansionState::Truncated);
+        store
+            .apply_calendar_objects(
+                &cal,
+                &[ObjectOp::Upsert(Box::new(ObjectRow {
+                    href: "https://x/c/d.ics".into(),
+                    etag: None,
+                    raw_ical: daily_with_alarms().into(),
+                    index,
+                    occurrences,
+                }))],
+                later,
+                None,
+                CalendarRoom::UNLIMITED,
+            )
+            .unwrap();
+        let next = Window::around(Utc.with_ymd_and_hms(2026, 10, 7, 15, 0, 0).unwrap());
+        let shifts: Vec<SeriesShift> = store
+            .stale_series(next, 0, SHIFT_BATCH_ROWS)
+            .unwrap()
+            .iter()
+            .map(|s| shift_series(s, next, &ExpansionLimits::DEFAULT))
+            .collect();
+        assert!(shifts[0].replace_all);
+        // Una ocurrencia que está hoy y también en lo que se reinserta.
+        let (object_id, recurrence_id): (i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT object_id, recurrence_id FROM occurrences ORDER BY starts_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            shifts[0]
+                .added
+                .iter()
+                .any(|o| o.recurrence_id == recurrence_id),
+            "la ocurrencia elegida tiene que sobrevivir al corrimiento"
+        );
+        store
+            .snooze_reminder(object_id, recurrence_id, 0, at("2026-10-06T16:00:00Z"), 1)
+            .unwrap();
+
+        store
+            .apply_window_shift(
+                next,
+                &shifts,
+                true,
+                CalendarRoom::UNLIMITED,
+                &ExpansionLimits::DEFAULT,
+            )
+            .unwrap();
+
+        assert_eq!(snoozed_recurrences(&store), vec![recurrence_id]);
     }
 
     /// **Los títulos no se copian a cada ocurrencia.** Una `THISANDFUTURE`
