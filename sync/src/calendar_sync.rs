@@ -354,6 +354,31 @@ impl<K: KeySource, C: CredentialSource> CalendarSync<K, C> {
         }
         self.set_status(account_id, AreaState::Syncing, "").await;
 
+        // Si el aviso por defecto (`vasak-calendar#11`) cambió desde la última
+        // vuelta, re-derivar lo guardado ahora: el sync incremental no lo haría
+        // —un evento sin cambios no se re-expande—, así que sin esto apagarlo o
+        // cambiar los minutos no tocaría las alarmas ya materializadas. Vale para
+        // los dos backends, así que va acá y no en cada camino. Lo escrito, si
+        // algo cambió, despierta al planificador por el aviso de cambio de área.
+        let expansion = self.round_expansion();
+        let max_alarms = self.limits.max_account_alarms;
+        match self
+            .store(account_id, move |s| {
+                s.reconcile_default_reminders(&expansion, max_alarms)
+            })
+            .await
+        {
+            Ok(n) if n > 0 => {
+                tracing::info!(
+                    "'{account_id}': se re-derivaron {n} eventos por el aviso por defecto"
+                )
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("'{account_id}': no se pudo reconciliar el aviso por defecto: {e:?}")
+            }
+        }
+
         // Elegir el backend y despachar: CalDAV o Microsoft Graph.
         let backend_kind = match self.forced_backend_kind {
             Some(kind) => kind,
