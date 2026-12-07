@@ -796,20 +796,25 @@ impl Store {
     /// la ventana no tocaría sus alarmas ya materializadas hasta que el evento
     /// cambie en el servidor —que puede no pasar nunca—. Esto cierra esa brecha:
     /// compara la preferencia de ahora contra la última aplicada (en
-    /// `store_meta`) y, si cambió, **recalcula sólo las alarmas**, sin tocar las
-    /// ocurrencias guardadas.
+    /// `store_meta`) y, si cambió, **recalcula sólo las alarmas por defecto**, sin
+    /// tocar las ocurrencias guardadas.
     ///
-    /// Un cambio de preferencia no cambia el conjunto de ocurrencias, sólo sus
-    /// alarmas por defecto. Por eso se re-deriva cada evento desde su iCal —para
-    /// saber, por instancia, cuáles no traen `VALARM` propio y qué alarmas les
-    /// tocan— pero se actualizan las alarmas **únicamente de las ocurrencias que
-    /// siguen guardadas**: las filas de `occurrences` —y sus pospuestos, que
-    /// cuelgan de ellas por la cascada— no se tocan. Así una expansión que su
-    /// deadline recorta a un prefijo distinto no borra ocurrencias, alarmas ajenas
-    /// ni pospuestos, y el total de ocurrencias no puede crecer ni pasar
-    /// `max_account_occurrences`. Un evento con `VALARM` propio conserva sus
-    /// alarmas (lo decide `had_alarms` en la expansión, por instancia); los de
-    /// todo el día nunca reciben el default.
+    /// Un cambio de preferencia sólo afecta a las alarmas por defecto (sintéticas,
+    /// de los eventos **sin `VALARM`**), no al conjunto de ocurrencias. Por eso NO
+    /// se re-expande: para cada evento sin `VALARM` propio se borran sus alarmas
+    /// —que son todas el default sintético— y se reinsertan desde las **ocurrencias
+    /// ya guardadas** (su `starts_at` menos el aviso nuevo, salvo las de todo el
+    /// día). Así se cubren TODAS las ocurrencias guardadas: no hay una re-expansión
+    /// que su deadline pueda recortar a un prefijo y dejar la cola con el aviso
+    /// viejo. Las filas de `occurrences` —y sus pospuestos, que cuelgan de ellas
+    /// por la cascada— no se tocan, así que el total de ocurrencias no cambia ni
+    /// puede pasar `max_account_occurrences`. Un evento con `VALARM` propio se
+    /// salta por completo: sus alarmas son las del `VALARM`, no el default.
+    ///
+    /// Límite conocido: `event_has_valarm` mira el evento entero, así que una serie
+    /// donde sólo una excepción (`RECURRENCE-ID`) difiere en tener o no `VALARM`
+    /// queda con el default de esa instancia desfasado hasta el próximo cambio del
+    /// evento en el servidor. Es raro y se auto-corrige; no se re-expande por eso.
     ///
     /// Devuelve cuántos eventos se recorrieron (0 si la preferencia no cambió, si
     /// todavía no hay nada guardado, o si el resultado pasaría
@@ -823,8 +828,10 @@ impl Store {
     /// pasaría el tope, se descarta todo (rollback) y sólo se deja la marca al
     /// día, para no reintentar cada vuelta.
     ///
-    /// shortcut: re-deriva todos los eventos en una transacción bajo el lock del
-    /// almacén, sin lotear ni deadline propio. Para un calendario enorme convendría
+    /// shortcut: recorre todos los eventos en una transacción bajo el lock del
+    /// almacén, sin lotear. No re-expande: parsea el `raw_ical` sólo para ver si el
+    /// evento trae su propio `VALARM`, y la alarma por defecto la calcula con SQL
+    /// sobre las ocurrencias ya guardadas. Para un calendario enorme convendría
     /// lotear con un cursor; subir si una vuelta se queda sin tiempo acá.
     pub fn reconcile_default_reminders(
         &mut self,
@@ -835,16 +842,16 @@ impl Store {
         if read_default_reminder(&self.connection)?.as_deref() == Some(desired.as_str()) {
             return Ok(0);
         }
-        // Sin ventana guardada no hay eventos expandidos que reconciliar: se deja
-        // la marca al día y el primer sync de verdad materializa con el valor
-        // nuevo, sin re-derivar nada después.
-        let Some(window) = read_window(&self.connection)? else {
+        // Sin ventana guardada no hay ocurrencias materializadas que reconciliar:
+        // se deja la marca al día y el primer sync de verdad las materializa con el
+        // valor nuevo.
+        if read_window(&self.connection)?.is_none() {
             write_default_reminder(&self.connection, &desired)?;
             return Ok(0);
-        };
+        }
 
         let transaction = self.connection.transaction().map_err(classify)?;
-        let objects: Vec<(i64, String)> = {
+        let events: Vec<(i64, String)> = {
             let mut statement = transaction
                 .prepare(
                     "SELECT id, raw_ical FROM calendar_objects
@@ -857,51 +864,32 @@ impl Store {
             rows.collect::<Result<_, _>>().map_err(classify)?
         };
 
+        let offset = limits.default_reminder;
         let mut count = 0usize;
-        for (id, raw_ical) in objects {
-            let (_, occurrences) = derive_with_occurrences(&raw_ical, window, limits);
-            for occurrence in &occurrences {
-                // Sólo las ocurrencias que siguen guardadas: así un cambio de
-                // preferencia nunca borra ni resucita ocurrencias (ni sus
-                // pospuestos, que cuelgan de la ocurrencia por la cascada) —aunque
-                // una expansión recortada por su deadline devuelva un prefijo
-                // distinto— y la FK de `alarms` hacia `occurrences` se respeta.
-                let stored = transaction
-                    .prepare_cached(
-                        "SELECT 1 FROM occurrences WHERE object_id = ?1 AND recurrence_id = ?2",
-                    )
-                    .and_then(|mut s| {
-                        s.query_row(rusqlite::params![id, occurrence.recurrence_id], |_| Ok(()))
-                            .optional()
-                    })
-                    .map_err(classify)?
-                    .is_some();
-                if !stored {
-                    continue;
-                }
+        for (id, raw_ical) in events {
+            // Un evento con `VALARM` propio no recibe el aviso por defecto: sus
+            // alarmas son las del `VALARM`, no el default, así que no se tocan. En
+            // los demás, todas las alarmas guardadas son el default sintético, y se
+            // recomputan **desde las ocurrencias ya guardadas, sin re-expandir**:
+            // así se cubren todas —una re-expansión recortada por su deadline podría
+            // devolver un prefijo y dejar las de la cola con el valor viejo— y no se
+            // tocan ni las filas de `occurrences` ni sus pospuestos.
+            if event_has_valarm(&raw_ical) {
+                continue;
+            }
+            transaction
+                .prepare_cached("DELETE FROM alarms WHERE object_id = ?1")
+                .and_then(|mut s| s.execute([id]))
+                .map_err(classify)?;
+            if let Some(off) = offset {
                 transaction
                     .prepare_cached(
-                        "DELETE FROM alarms WHERE object_id = ?1 AND recurrence_id = ?2",
+                        "INSERT INTO alarms (object_id, recurrence_id, position, fires_at, action)
+                         SELECT object_id, recurrence_id, 0, starts_at - ?2, 'DISPLAY'
+                           FROM occurrences WHERE object_id = ?1 AND all_day = 0",
                     )
-                    .and_then(|mut s| s.execute(rusqlite::params![id, occurrence.recurrence_id]))
+                    .and_then(|mut s| s.execute(rusqlite::params![id, off]))
                     .map_err(classify)?;
-                for alarm in &occurrence.alarms {
-                    transaction
-                        .prepare_cached(
-                            "INSERT INTO alarms (object_id, recurrence_id, position, fires_at, action)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                        )
-                        .and_then(|mut s| {
-                            s.execute(rusqlite::params![
-                                id,
-                                occurrence.recurrence_id,
-                                alarm.position,
-                                alarm.at,
-                                alarm.action
-                            ])
-                        })
-                        .map_err(classify)?;
-                }
             }
             count += 1;
         }
@@ -1425,6 +1413,19 @@ fn write_window(connection: &rusqlite::Connection, window: Window) -> Result<(),
         )
         .map(|_| ())
         .map_err(classify)
+}
+
+/// Si el iCal de un evento trae algún `VALARM` (en el maestro o en una
+/// excepción). Sólo parsea —no expande la recurrencia, que es lo caro—, así que
+/// es barato y robusto frente al plegado y a un `BEGIN:VALARM` que fuera el valor
+/// de una propiedad. Un evento con `VALARM` propio no recibe el aviso por defecto,
+/// así que la reconciliación lo salta y no le toca las alarmas.
+fn event_has_valarm(raw: &str) -> bool {
+    ical::parse_document(raw)
+        .components
+        .iter()
+        .filter(|c| c.name == "VEVENT")
+        .any(|c| c.children.iter().any(|child| child.name == "VALARM"))
 }
 
 /// Cómo se guarda el aviso por defecto ya aplicado: los segundos antes del
@@ -2876,5 +2877,37 @@ pub(crate) mod tests {
         let after = lead_times(&store);
         assert_eq!(after.len(), before.len());
         assert!(after.iter().all(|&s| s == 1800), "{after:?}");
+    }
+
+    /// Una re-expansión acotada (por tope o por deadline) devuelve sólo un
+    /// prefijo de las ocurrencias; la reconciliación opera sobre todas las
+    /// guardadas, así que ninguna —ni la cola— queda con el aviso viejo.
+    #[test]
+    fn reconciliar_cubre_toda_la_cola_aunque_una_re_expansion_la_recortaria() {
+        let temp = TempDir::new("cal-recon-cola");
+        let daily = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:d\r\nSUMMARY:d\r\n\
+                     DTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY\r\n\
+                     END:VEVENT\r\nEND:VCALENDAR\r\n"
+            .to_string();
+        let events = [("https://x/c/d.ics", daily)];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        let stored = count(&store, "SELECT count(*) FROM occurrences");
+        assert!(stored > 100, "{stored} ocurrencias guardadas");
+        assert_eq!(lead_times(&store).len() as i64, stored);
+
+        // Límites que re-expandirían sólo 5 ocurrencias.
+        let tight = ExpansionLimits {
+            max_occurrences: 5,
+            ..limits_with(Some(1800))
+        };
+        store.reconcile_default_reminders(&tight, u64::MAX).unwrap();
+
+        let after = lead_times(&store);
+        assert_eq!(after.len() as i64, stored);
+        assert!(
+            after.iter().all(|&s| s == 1800),
+            "alguna ocurrencia quedó con el aviso viejo"
+        );
+        assert_eq!(count(&store, "SELECT count(*) FROM occurrences"), stored);
     }
 }
