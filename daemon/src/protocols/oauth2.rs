@@ -18,6 +18,11 @@ use std::sync::{Arc, LazyLock};
 const MARGEN: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 /// Lo que el proveedor devolvió al canjear un código o refrescar un token.
+///
+/// `Clone` porque, con consentimiento por capacidad, los tokens de un grant ya
+/// completado esperan en el pendiente a que terminen los demás antes de crear la
+/// cuenta (ver [`crate::pending::CollectedGrant`]).
+#[derive(Debug, Clone)]
 pub struct FreshTokens {
     pub access: String,
     pub refresh: Option<String>,

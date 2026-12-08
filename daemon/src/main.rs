@@ -567,9 +567,26 @@ impl AccountManager {
             );
         }
         let capacidades = filtrado.available;
+        if capacidades.is_empty() {
+            return Err(FdoError::InvalidArgs(
+                "ninguna de las capacidades pedidas está disponible todavía en este proveedor"
+                    .into(),
+            ));
+        }
+
+        // El plan de grants. Con consentimiento por capacidad se consiente **una
+        // capacidad por grant**, para que cada refresh_token quede acotado a sus
+        // alcances: así el token que emite lleva —de verdad, no sólo en el pedido—
+        // sólo los de esa capacidad, lo que acotar el pedido no logra dentro de un
+        // mismo recurso. Cuando todas piden lo mismo (una sola, o alcances
+        // compartidos) una sola pantalla alcanza y no sobre-autoriza.
+        let grants = plan_de_grants(&proveedor, &capacidades);
+        let (primero, resto) = grants
+            .split_first()
+            .expect("capacidades no está vacío, así que plan_de_grants tampoco");
 
         let (auth_url, verifier, state) =
-            protocols::oauth2::authorization_url(&proveedor, &capacidades, &redirect_uri)
+            protocols::oauth2::authorization_url(&proveedor, primero, &redirect_uri)
                 .map_err(|e| FdoError::Failed(e.to_string()))?;
 
         let request_id = self
@@ -580,10 +597,14 @@ impl AccountManager {
                 uid,
                 Flow::OAuth2(OAuthFlow {
                     provider_id: proveedor.id.clone(),
-                    capabilities: capacidades,
+                    capabilities: capacidades.clone(),
                     redirect_uri,
                     verifier,
                     state: state.clone(),
+                    grant_capabilities: primero.clone(),
+                    remaining_grants: resto.to_vec(),
+                    collected: vec![],
+                    identity: None,
                 }),
             ))
             .map_err(FdoError::Failed)?;
@@ -651,6 +672,77 @@ impl AccountManager {
         .await
         .map_err(|e| FdoError::Failed(e.to_string()))?;
 
+        // De quién es la cuenta. Se resuelve con el token del primer grant y se
+        // reusa: con consentimiento por capacidad hay varios grants y pedirla en
+        // cada uno serían N llamadas iguales. Que no se resuelva no corta el flujo
+        // —ver `resolve_identity`—, y sólo se avisa una vez, en el primer grant.
+        let identidad = match pendiente.identity {
+            Some(id) => Some(id),
+            None => {
+                let resuelta =
+                    protocols::oauth2::resolve_identity(&proveedor, &frescos.access).await;
+                if resuelta.is_none() {
+                    tracing::warn!(
+                        "cuenta de '{}' conectada sin identidad: las aplicaciones van a \
+                         pedir que se reconecte",
+                        proveedor.id,
+                    );
+                }
+                resuelta
+            }
+        };
+
+        // Este grant, al montón de los ya completados.
+        let mut collected = pendiente.collected;
+        collected.push(pending::CollectedGrant {
+            capabilities: pendiente.grant_capabilities.clone(),
+            tokens: frescos,
+        });
+
+        // ¿Faltan grants? Entonces la cuenta no se crea todavía: se abre la
+        // siguiente pantalla de consentimiento y se devuelve su URL con un
+        // `request_id` nuevo que arrastra lo ya juntado (la identidad incluida). La
+        // cuenta se crea recién al completar el último grant, así un flujo
+        // abandonado a la mitad no deja una cuenta con sólo algunas capacidades ni
+        // tokens huérfanos en el almacén.
+        if let Some((siguiente, resto)) = pendiente.remaining_grants.split_first() {
+            let (auth_url, verifier, estado) = protocols::oauth2::authorization_url(
+                &proveedor,
+                siguiente,
+                &pendiente.redirect_uri,
+            )
+            .map_err(|e| FdoError::Failed(e.to_string()))?;
+
+            let nuevo_id = self
+                .pendientes
+                .lock()
+                .await
+                .insert(PendingAuth::new(
+                    uid,
+                    Flow::OAuth2(OAuthFlow {
+                        provider_id: pendiente.provider_id,
+                        capabilities: pendiente.capabilities,
+                        redirect_uri: pendiente.redirect_uri,
+                        verifier,
+                        state: estado.clone(),
+                        grant_capabilities: siguiente.to_vec(),
+                        remaining_grants: resto.to_vec(),
+                        collected,
+                        identity: identidad,
+                    }),
+                ))
+                .map_err(FdoError::Failed)?;
+
+            return serde_json::to_string(&serde_json::json!({
+                "request_id": nuevo_id,
+                "auth_url": auth_url,
+                "state": estado,
+            }))
+            .map_err(|e| FdoError::Failed(format!("Error de serialización: {e}")));
+        }
+
+        // Último grant: se crea la cuenta con todas las capacidades juntadas.
+        //
         // El nombre que puso la persona, o el del proveedor si dejó el campo
         // vacío. Sin esto la lista mostraría cuentas sin nombre.
         let nombre = if display_name.trim().is_empty() {
@@ -659,33 +751,22 @@ impl AccountManager {
             display_name
         };
 
-        // De quién es la cuenta. Va acá, con el token recién emitido en la mano:
-        // es lo que completa `username` y las direcciones que lo llevan adentro.
-        // Que no se resuelva no corta el flujo — ver `resolve_identity`.
-        let identidad = protocols::oauth2::resolve_identity(&proveedor, &frescos.access).await;
-        if identidad.is_none() {
-            tracing::warn!(
-                "cuenta de '{}' conectada sin identidad: las aplicaciones van a \
-                 pedir que se reconecte",
-                proveedor.id,
-            );
-        }
-
-        let capabilities: HashMap<CapabilityType, serde_json::Value> = pendiente
-            .capabilities
-            .iter()
-            .map(|capacidad| {
-                (
+        // Un config por capacidad, con los tokens del grant que la consintió: cada
+        // capacidad lleva su propio vencimiento y sus propios alcances.
+        let mut capabilities: HashMap<CapabilityType, serde_json::Value> = HashMap::new();
+        for grant in &collected {
+            for capacidad in &grant.capabilities {
+                capabilities.insert(
                     *capacidad,
                     protocols::oauth2::capability_config(
                         &proveedor,
                         capacidad,
-                        &frescos,
+                        &grant.tokens,
                         identidad.as_deref(),
                     ),
-                )
-            })
-            .collect();
+                );
+            }
+        }
 
         let account_id = self
             .con_candado(uid, || async {
@@ -698,7 +779,7 @@ impl AccountManager {
                 // Los secretos después de la cuenta: si esto falla, queda una cuenta sin
                 // token que la persona puede borrar y rehacer. Al revés quedarían tokens
                 // huérfanos que nada limpia.
-                guardar_secretos_de_oauth(uid, &account_id, &proveedor, &frescos)?;
+                guardar_secretos_de_oauth(uid, &account_id, &proveedor, &collected)?;
 
                 Ok::<_, FdoError>(account_id)
             })
@@ -1349,23 +1430,77 @@ fn summarize_accounts(
 /// El `client_secret` se guarda con la cuenta y no se lee del catálogo cada vez:
 /// si mañana cambia el archivo de `/etc`, las cuentas ya conectadas siguen
 /// renovándose con el secreto con el que se autorizaron.
+/// Cómo se reparten las capacidades en pantallas de consentimiento (grants).
+///
+/// Un grant **por capacidad** cuando dos piden alcances distintos: así cada
+/// refresh_token queda consentido sólo a su capacidad, y el token que emite no
+/// lleva los alcances de otra dentro del mismo recurso. Un **solo** grant con
+/// todas cuando piden lo mismo (una sola capacidad, o alcances compartidos):
+/// compartir no sobre-autoriza. Es el mismo criterio `multi` con el que
+/// `resource_plan` decide la clave del token, así lo que se escribe al conectar
+/// es lo que la ruta de lectura busca al refrescar.
+fn plan_de_grants(
+    proveedor: &providers::Provider,
+    capacidades: &[CapabilityType],
+) -> Vec<Vec<CapabilityType>> {
+    let alcances_de = |cap: &CapabilityType| -> std::collections::BTreeSet<String> {
+        proveedor
+            .scopes
+            .get(cap)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
+    let primero = capacidades.first().map(&alcances_de).unwrap_or_default();
+    let multi = capacidades.iter().any(|c| alcances_de(c) != primero);
+    if multi {
+        capacidades.iter().map(|c| vec![*c]).collect()
+    } else {
+        vec![capacidades.to_vec()]
+    }
+}
+
+/// Guarda los secretos de una cuenta OAuth recién conectada: el `client_secret`
+/// si lo hay, y el par access/refresh de cada grant bajo su clave.
+///
+/// Con varios grants (consentimiento por capacidad) cada capacidad guarda su par
+/// bajo `access:CAP`/`refresh:CAP`, para que el refresh de una quede consentido
+/// sólo a sus alcances. Con un solo grant —una capacidad, o alcances
+/// compartidos— van bajo `access`/`refresh`, el de siempre. El criterio
+/// (`collected.len() > 1`) es el mismo `multi` de `resource_plan`, así lo que se
+/// escribe acá es lo que la ruta de lectura busca después.
 fn guardar_secretos_de_oauth(
     uid: u32,
     account_id: &str,
     proveedor: &providers::Provider,
-    frescos: &protocols::oauth2::FreshTokens,
+    collected: &[pending::CollectedGrant],
 ) -> zbus::fdo::Result<()> {
     let guardar = |clave: &str, valor: &str| -> zbus::fdo::Result<()> {
         storage::SecretStore::store_secret(uid, account_id, clave, valor)
             .map_err(|e| FdoError::Failed(format!("Error al guardar '{clave}': {e}")))
     };
 
-    guardar("access", &frescos.access)?;
-    if let Some(refresh) = &frescos.refresh {
-        guardar("refresh", refresh)?;
-    }
     if let Some(secreto) = proveedor.client_secret.as_deref().filter(|s| !s.is_empty()) {
         guardar("client_secret", secreto)?;
+    }
+
+    let multi = collected.len() > 1;
+    for grant in collected {
+        for capacidad in &grant.capabilities {
+            let (clave_access, clave_refresh) = if multi {
+                (
+                    format!("access:{}", capacidad.as_id()),
+                    format!("refresh:{}", capacidad.as_id()),
+                )
+            } else {
+                ("access".to_string(), "refresh".to_string())
+            };
+            guardar(&clave_access, &grant.tokens.access)?;
+            if let Some(refresh) = &grant.tokens.refresh {
+                guardar(&clave_refresh, refresh)?;
+            }
+        }
     }
     Ok(())
 }
