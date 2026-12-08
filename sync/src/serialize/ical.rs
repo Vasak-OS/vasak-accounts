@@ -38,6 +38,7 @@
 
 use super::{detect_eol, escape_text, fold, logical_lines, render, Change, Logical};
 use crate::ical::{same_calendar_address, split_line, DateValue};
+use std::collections::HashSet;
 
 /// Lo que puede salir mal al serializar.
 ///
@@ -884,13 +885,43 @@ fn valid_x_name(name: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Agrega las propiedades `X-` del parche al crear el evento. El nombre ya se
-/// validó como `x-name` (ver [`EventPatch::validate`]); el valor se escapa y ya
-/// se rechazó el control, así que la línea no se puede partir.
-fn append_x_props(out: &mut Vec<String>, x_props: &[(String, String)]) {
+/// Agrega las propiedades `X-` del parche que todavía **no** se escribieron en el
+/// recorrido (las que `done` no registró). Al crear, `done` viene vacío y se
+/// agregan todas; al editar, agrega sólo las `X-` nuevas —una marca como
+/// `X-VASAK-GOAL-DONE` que el evento todavía no tenía—. El nombre ya se validó
+/// como `x-name` (ver [`EventPatch::validate`]); el valor se escapa y ya se
+/// rechazó el control, así que la línea no se puede partir.
+fn append_missing_x_props(
+    out: &mut Vec<String>,
+    x_props: &[(String, String)],
+    done: &HashSet<String>,
+) {
     for (name, value) in x_props {
-        out.extend(fold(&render(name, &[], &escape_text(value))));
+        if !done.contains(&name.to_ascii_uppercase()) {
+            out.extend(fold(&render(name, &[], &escape_text(value))));
+        }
     }
+}
+
+/// Reescribe en el lugar una `X-` que el parche fija —marcar o togglear una marca
+/// propia, como `X-VASAK-GOAL-DONE`—, sin duplicarla: una segunda línea con el
+/// mismo nombre en el crudo se descarta. Una línea `X-` (u otra propiedad) que el
+/// parche **no** nombra se deja byte por byte, igual que antes; por eso mover un
+/// bloque de objetivo conserva su `X-VASAK-GOAL` solo. Devuelve si tomó la línea.
+fn put_x_prop(
+    ctx: &mut EditContext,
+    x_props: &[(String, String)],
+    done: &mut HashSet<String>,
+) -> bool {
+    for (name, value) in x_props {
+        if name.eq_ignore_ascii_case(ctx.name) {
+            if done.insert(name.to_ascii_uppercase()) {
+                ctx.rewrite(&escape_text(value));
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// Qué propiedades de un evento ya se reescribieron, para no duplicarlas ni
@@ -906,6 +937,9 @@ struct EventDone {
     /// Si ya contesté: fijado mi `PARTSTAT` en mi `ATTENDEE`. Evita tocar un
     /// segundo asistente que coincidiera.
     partstat: bool,
+    /// Las `X-` ya reescritas en el recorrido, en mayúscula: para no duplicarlas
+    /// al cerrar el componente ni dejar pasar una segunda línea del mismo nombre.
+    x_props: HashSet<String>,
 }
 
 impl ComponentPatch for EventPatch {
@@ -935,13 +969,11 @@ impl ComponentPatch for EventPatch {
         Ok(())
     }
 
-    /// Al crear: lo estándar de [`flush_missing`] más las propiedades `X-`. Van
-    /// sólo acá —en el camino de creación—, no en `flush_missing`, para que editar
-    /// un evento que ya las tiene no las duplique: el recorrido conservador ya
-    /// preserva las `X-` byte a byte.
+    /// Al crear: todo lo que fija el parche, las `X-` incluidas. Con `done` vacío,
+    /// `flush_missing` → `append_missing_x_props` las agrega todas, así que crear y
+    /// editar comparten el mismo camino de cierre.
     fn push_set(&self, out: &mut Vec<String>) {
         self.flush_missing(out, &Self::Done::default());
-        append_x_props(out, &self.x_props);
     }
 
     fn edit_field(&self, ctx: &mut EditContext, done: &mut Self::Done) -> bool {
@@ -953,7 +985,9 @@ impl ComponentPatch for EventPatch {
             "DTEND" => put_date(ctx, &self.end, &mut done.end),
             "CATEGORIES" => put_categories(ctx, &self.categories, &mut done.categories),
             "ATTENDEE" => put_partstat(ctx, &self.partstat, &self.my_address, &mut done.partstat),
-            _ => return false,
+            // Cualquier otra línea: si el parche fija una `X-` con ese nombre, se
+            // reescribe en el lugar; si no, se preserva byte por byte (`false`).
+            _ => return put_x_prop(ctx, &self.x_props, &mut done.x_props),
         }
         true
     }
@@ -967,6 +1001,7 @@ impl ComponentPatch for EventPatch {
         append_categories(out, &self.categories, done.categories, "CATEGORIES");
         // `partstat` **no** se agrega si faltaba: si no hay un `ATTENDEE` que sea
         // yo, contestar es un no-op seguro —no me agrego ni invento la línea—.
+        append_missing_x_props(out, &self.x_props, &done.x_props);
     }
 }
 
@@ -1149,8 +1184,8 @@ mod tests {
         }
     }
 
-    /// **Editar no escribe `x_props`**: el recorrido conservador deja la `X-` que
-    /// el evento ya tenía, una sola vez, aunque el parche traiga la misma.
+    /// **Editar con la misma `X-` que ya tiene**: el recorrido la reescribe en el
+    /// lugar, una sola vez, y sin `x_props` en el parche la conserva igual.
     #[test]
     fn editar_conserva_la_x_vasak_goal_sin_duplicarla() {
         let raw = "BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Bloque\r\n\
@@ -1172,6 +1207,90 @@ mod tests {
             },
         );
         assert_eq!(out.matches("X-VASAK-GOAL:abc-123").count(), 1, "{out}");
+    }
+
+    const BLOCK: &str = "BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Bloque\r\n\
+        X-VASAK-GOAL:abc-123\r\nDTSTART:20260915T140000Z\r\nEND:VEVENT\r\n";
+
+    /// **Marcar hecho un bloque que no tenía la marca**: la línea se agrega al
+    /// cerrar y `X-VASAK-GOAL` sigue una sola vez.
+    #[test]
+    fn editar_agrega_la_x_vasak_goal_done_que_faltaba() {
+        let patch = EventPatch {
+            x_props: xp("X-VASAK-GOAL-DONE", "true"),
+            ..Default::default()
+        };
+        let out = edited(BLOCK, &patch);
+        assert_eq!(out.matches("X-VASAK-GOAL-DONE:true").count(), 1, "{out}");
+        assert_eq!(out.matches("X-VASAK-GOAL:abc-123").count(), 1, "{out}");
+    }
+
+    /// **Desmarcar y marcar (toggle)**: la línea existente se reescribe en el
+    /// lugar, sin una segunda del mismo nombre.
+    #[test]
+    fn editar_reescribe_la_x_vasak_goal_done_sin_duplicarla() {
+        let raw = "BEGIN:VEVENT\r\nUID:a\r\nX-VASAK-GOAL:g\r\n\
+            X-VASAK-GOAL-DONE:false\r\nDTSTART:20260915T140000Z\r\nEND:VEVENT\r\n";
+        let patch = EventPatch {
+            x_props: xp("X-VASAK-GOAL-DONE", "true"),
+            ..Default::default()
+        };
+        let out = edited(raw, &patch);
+        assert_eq!(out.matches("X-VASAK-GOAL-DONE").count(), 1, "{out}");
+        assert!(out.contains("X-VASAK-GOAL-DONE:true"), "{out}");
+        assert!(!out.contains("X-VASAK-GOAL-DONE:false"), "{out}");
+        assert_eq!(out.matches("X-VASAK-GOAL:g").count(), 1, "{out}");
+    }
+
+    /// **Mover un bloque** (parche sólo con `start`) deja las dos marcas intactas.
+    #[test]
+    fn mover_un_bloque_conserva_la_goal_y_la_done() {
+        let raw = "BEGIN:VEVENT\r\nUID:a\r\nX-VASAK-GOAL:g\r\n\
+            X-VASAK-GOAL-DONE:true\r\nDTSTART:20260915T140000Z\r\nEND:VEVENT\r\n";
+        let patch = EventPatch {
+            start: utc("20260916T150000Z"),
+            ..Default::default()
+        };
+        let out = edited(raw, &patch);
+        assert!(out.contains("X-VASAK-GOAL:g\r\n"), "{out}");
+        assert!(out.contains("X-VASAK-GOAL-DONE:true\r\n"), "{out}");
+        assert!(out.contains("DTSTART:20260916T150000Z"), "{out}");
+    }
+
+    /// **Inyección al editar**: un nombre o valor inválido se rechaza también
+    /// en el camino de edición.
+    #[test]
+    fn editar_rechaza_x_props_invalidas() {
+        for (name, value) in [
+            ("X-A\r\nSUMMARY", "v"),
+            ("FOO", "v"),
+            ("X-VASAK-GOAL-DONE", "t\r\nX:y"),
+        ] {
+            let patch = EventPatch {
+                x_props: xp(name, value),
+                ..Default::default()
+            };
+            assert_eq!(
+                apply_changes(BLOCK, &patch),
+                Err(SerializeError::InvalidXProp),
+                "{name:?}/{value:?}"
+            );
+        }
+    }
+
+    /// **Crear** sigue escribiendo todas las `x_props` del parche.
+    #[test]
+    fn crear_escribe_la_goal_y_la_done() {
+        let patch = EventPatch {
+            x_props: vec![
+                ("X-VASAK-GOAL".to_string(), "g".to_string()),
+                ("X-VASAK-GOAL-DONE".to_string(), "false".to_string()),
+            ],
+            ..Default::default()
+        };
+        let out = created("u", "20260901T000000Z", &patch);
+        assert!(out.contains("X-VASAK-GOAL:g"), "{out}");
+        assert!(out.contains("X-VASAK-GOAL-DONE:false"), "{out}");
     }
 
     /// **El corazón de la escritura conservadora: lo que no se toca sale igual.**
