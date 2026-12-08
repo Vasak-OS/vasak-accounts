@@ -699,74 +699,65 @@ impl AccountManager {
             tokens: frescos,
         });
 
-        // ¿Faltan grants? Entonces la cuenta no se crea todavía: se abre la
-        // siguiente pantalla de consentimiento y se devuelve su URL con un
-        // `request_id` nuevo que arrastra lo ya juntado (la identidad incluida). La
-        // cuenta se crea recién al completar el último grant, así un flujo
-        // abandonado a la mitad no deja una cuenta con sólo algunas capacidades ni
-        // tokens huérfanos en el almacén.
-        if let Some((siguiente, resto)) = pendiente.remaining_grants.split_first() {
-            let (auth_url, verifier, estado) = protocols::oauth2::authorization_url(
-                &proveedor,
-                siguiente,
-                &pendiente.redirect_uri,
-            )
-            .map_err(|e| FdoError::Failed(e.to_string()))?;
+        // ¿Faltan grants, o ya se consintió todo? La decisión y, en el último
+        // grant, el armado del config de cada capacidad viven en `tras_canjear_grant`
+        // —puro, sin D-Bus ni red— para poder probarlos; acá queda sólo el camino de
+        // integración. Si falta consentir, la cuenta no se crea todavía: se abre la
+        // siguiente pantalla y se devuelve su URL con un `request_id` nuevo que
+        // arrastra lo ya juntado (la identidad incluida), así un flujo abandonado a
+        // la mitad no deja una cuenta a medias ni tokens huérfanos en el almacén.
+        let capabilities = match tras_canjear_grant(
+            &proveedor,
+            pendiente.remaining_grants,
+            &collected,
+            identidad.as_deref(),
+        ) {
+            TrasGrant::ProximoGrant { capacidades, resto } => {
+                let (auth_url, verifier, estado) = protocols::oauth2::authorization_url(
+                    &proveedor,
+                    &capacidades,
+                    &pendiente.redirect_uri,
+                )
+                .map_err(|e| FdoError::Failed(e.to_string()))?;
 
-            let nuevo_id = self
-                .pendientes
-                .lock()
-                .await
-                .insert(PendingAuth::new(
-                    uid,
-                    Flow::OAuth2(OAuthFlow {
-                        provider_id: pendiente.provider_id,
-                        capabilities: pendiente.capabilities,
-                        redirect_uri: pendiente.redirect_uri,
-                        verifier,
-                        state: estado.clone(),
-                        grant_capabilities: siguiente.to_vec(),
-                        remaining_grants: resto.to_vec(),
-                        collected,
-                        identity: identidad,
-                    }),
-                ))
-                .map_err(FdoError::Failed)?;
+                let nuevo_id = self
+                    .pendientes
+                    .lock()
+                    .await
+                    .insert(PendingAuth::new(
+                        uid,
+                        Flow::OAuth2(OAuthFlow {
+                            provider_id: pendiente.provider_id,
+                            capabilities: pendiente.capabilities,
+                            redirect_uri: pendiente.redirect_uri,
+                            verifier,
+                            state: estado.clone(),
+                            grant_capabilities: capacidades,
+                            remaining_grants: resto,
+                            collected,
+                            identity: identidad,
+                        }),
+                    ))
+                    .map_err(FdoError::Failed)?;
 
-            return serde_json::to_string(&serde_json::json!({
-                "request_id": nuevo_id,
-                "auth_url": auth_url,
-                "state": estado,
-            }))
-            .map_err(|e| FdoError::Failed(format!("Error de serialización: {e}")));
-        }
+                return serde_json::to_string(&serde_json::json!({
+                    "request_id": nuevo_id,
+                    "auth_url": auth_url,
+                    "state": estado,
+                }))
+                .map_err(|e| FdoError::Failed(format!("Error de serialización: {e}")));
+            }
+            TrasGrant::CrearCuenta(capabilities) => capabilities,
+        };
 
-        // Último grant: se crea la cuenta con todas las capacidades juntadas.
-        //
-        // El nombre que puso la persona, o el del proveedor si dejó el campo
-        // vacío. Sin esto la lista mostraría cuentas sin nombre.
+        // Último grant: se crea la cuenta. El nombre que puso la persona, o el del
+        // proveedor si dejó el campo vacío. Sin esto la lista mostraría cuentas sin
+        // nombre.
         let nombre = if display_name.trim().is_empty() {
             proveedor.display_name.clone()
         } else {
             display_name
         };
-
-        // Un config por capacidad, con los tokens del grant que la consintió: cada
-        // capacidad lleva su propio vencimiento y sus propios alcances.
-        let mut capabilities: HashMap<CapabilityType, serde_json::Value> = HashMap::new();
-        for grant in &collected {
-            for capacidad in &grant.capabilities {
-                capabilities.insert(
-                    *capacidad,
-                    protocols::oauth2::capability_config(
-                        &proveedor,
-                        capacidad,
-                        &grant.tokens,
-                        identidad.as_deref(),
-                    ),
-                );
-            }
-        }
 
         let account_id = self
             .con_candado(uid, || async {
@@ -1430,6 +1421,57 @@ fn summarize_accounts(
 /// El `client_secret` se guarda con la cuenta y no se lee del catálogo cada vez:
 /// si mañana cambia el archivo de `/etc`, las cuentas ya conectadas siguen
 /// renovándose con el secreto con el que se autorizaron.
+/// Qué hacer después de canjear un grant del consentimiento por capacidad.
+enum TrasGrant {
+    /// Falta consentir: las capacidades del próximo grant y los grants que quedan
+    /// después de ése.
+    ProximoGrant {
+        capacidades: Vec<CapabilityType>,
+        resto: Vec<Vec<CapabilityType>>,
+    },
+    /// Se consintió todo: el config de cada capacidad, listo para crear la cuenta.
+    CrearCuenta(HashMap<CapabilityType, serde_json::Value>),
+}
+
+/// Con los grants ya juntados, decide si falta abrir otra pantalla de
+/// consentimiento o ya se puede crear la cuenta; en el segundo caso arma el
+/// config de cada capacidad con los tokens del grant que la consintió (cada una
+/// con su propio vencimiento y sus propios alcances).
+///
+/// Puro a propósito: ni D-Bus ni red, así la decisión y el armado del config se
+/// prueban sin el camino de integración de `complete_auth` —que necesita bus del
+/// sistema, catálogo de `/etc` y una vuelta de red al proveedor—.
+fn tras_canjear_grant(
+    proveedor: &providers::Provider,
+    remaining_grants: Vec<Vec<CapabilityType>>,
+    collected: &[pending::CollectedGrant],
+    identidad: Option<&str>,
+) -> TrasGrant {
+    match remaining_grants.split_first() {
+        Some((siguiente, resto)) => TrasGrant::ProximoGrant {
+            capacidades: siguiente.to_vec(),
+            resto: resto.to_vec(),
+        },
+        None => {
+            let mut capabilities: HashMap<CapabilityType, serde_json::Value> = HashMap::new();
+            for grant in collected {
+                for capacidad in &grant.capabilities {
+                    capabilities.insert(
+                        *capacidad,
+                        protocols::oauth2::capability_config(
+                            proveedor,
+                            capacidad,
+                            &grant.tokens,
+                            identidad,
+                        ),
+                    );
+                }
+            }
+            TrasGrant::CrearCuenta(capabilities)
+        }
+    }
+}
+
 /// Cómo se reparten las capacidades en pantallas de consentimiento (grants).
 ///
 /// Un grant **por capacidad** cuando dos piden alcances distintos: así cada
