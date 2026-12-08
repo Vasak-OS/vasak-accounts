@@ -243,115 +243,96 @@ fn scopes_of(config: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// El **recurso OAuth** de un conjunto de alcances: los hosts de los que son
-/// URL, ordenados y sin repetir.
-///
-/// Microsoft emite un access_token **por recurso**: los alcances de
-/// `outlook.office.com` (IMAP) y los de `graph.microsoft.com` (calendario y
-/// contactos) dan tokens distintos, y el de uno responde 401 contra el otro. El
-/// recurso se deduce del host del alcance, que es el mismo criterio con el que
-/// la guarda de `providers.rs` comprueba que el correo y Graph son recursos
-/// distintos.
-///
-/// `None` cuando ningún alcance es una URL: una contraseña de aplicación de
-/// Nextcloud no tiene recurso, y `offline_access` o `openid` tampoco lo son.
-fn resource_of(scopes: &[String]) -> Option<String> {
-    let mut hosts: Vec<String> = scopes
-        .iter()
-        .filter_map(|alcance| url::Url::parse(alcance).ok())
-        .filter_map(|u| u.host_str().map(str::to_string))
-        .collect();
-    hosts.sort();
-    hosts.dedup();
-    (!hosts.is_empty()).then(|| hosts.join(","))
-}
-
-/// Cómo se guarda y se refresca el token de una capacidad, según su recurso.
+/// Cómo se guarda y se refresca el token de una capacidad.
 struct ResourcePlan {
     /// La clave con la que vive el access_token en el almacén de secretos.
     ///
-    /// `access` —la de siempre, un token por cuenta— sólo cuando todas las
-    /// capacidades de la cuenta caen en el **mismo recurso o en ninguno**: una
-    /// contraseña de aplicación de Nextcloud no tiene alcances, y un proveedor de
-    /// un solo host no se parte. `access:HOST` cuando la cuenta **mezcla
-    /// recursos**, para que el token de uno no se pise con el del otro y cada uno
-    /// quede acotado a su recurso. Microsoft los mezcla —correo por
-    /// `outlook.office.com`, calendario y contactos por `graph.microsoft.com`— y
-    /// **Google también**: el correo va por `mail.google.com` y el resto por
-    /// `www.googleapis.com`, así que su token se divide por host. No es una
-    /// regresión sino mejor separación de privilegios —el token de calendario
-    /// deja de llevar el alcance IMAP de Gmail— y funciona porque Google emite
-    /// tokens de alcance completo y no rota el refresh_token.
+    /// `access` —la de siempre, un token por cuenta— sólo cuando **todas** las
+    /// capacidades de la cuenta piden el **mismo conjunto de alcances**: una
+    /// contraseña de aplicación de Nextcloud sin alcances, o una cuenta de una
+    /// sola capacidad. Ahí compartir el token no sobre-autoriza a nadie, porque no
+    /// hay dos permisos distintos. `access:CAP` —un token por capacidad— en cuanto
+    /// dos capacidades piden alcances distintos: el token que se le entrega a un
+    /// llamador autorizado para `calendar` no puede llevar los alcances de
+    /// `contacts`, o saltearía el permiso de contactos. Microsoft (calendario y
+    /// contactos por `graph.microsoft.com`) y Google (calendario, contactos y
+    /// Drive por `www.googleapis.com`) agrupaban esas capacidades bajo un token por
+    /// **host** con la unión de sus alcances; partir por capacidad lo acota al
+    /// mínimo privilegio. Los alcances de una capacidad son de un solo host, así
+    /// que el token sigue siendo de un recurso y Microsoft sigue emitiendo el
+    /// correcto.
     access_key: String,
-    /// Las capacidades que comparten este recurso. Usan el mismo token, así que
-    /// su `expires_at` se actualiza junto y ninguna lo refresca de más.
+    /// Las capacidades que comparten este token: su `expires_at` se actualiza
+    /// junto. Con un token por capacidad, sólo la pedida; con el token por cuenta,
+    /// todas.
     group: Vec<CapabilityType>,
-    /// Los alcances a pedir al refrescar: la unión de los de las capacidades del
-    /// grupo. Mínimo privilegio —sólo los del recurso pedido— y, para Microsoft,
-    /// lo que determina para qué recurso vale el token nuevo.
+    /// Los alcances a pedir al refrescar: **sólo los de la capacidad pedida**.
+    /// Mínimo privilegio, y para Microsoft lo que determina para qué recurso vale
+    /// el token nuevo. (Con el token por cuenta todas piden lo mismo, así que esto
+    /// es también su unión.)
     scopes: Vec<String>,
     /// Si el access_token de alcance amplio del canje inicial —guardado bajo la
-    /// clave `access`— quedó huérfano y conviene borrarlo. Cierto sólo cuando la
-    /// cuenta es multi-recurso **y** ninguna capacidad resuelve a recurso `None`:
-    /// si alguna lo hiciera, su `access_key` volvería a ser `access` y ese token
-    /// sí se serviría, así que no se puede borrar.
+    /// clave `access`— quedó huérfano y conviene borrarlo. Cierto cuando la cuenta
+    /// guarda un token por capacidad (`access:CAP`): ninguna se sirve ya de
+    /// `access`, que además lleva la unión de todos los alcances y servirlo
+    /// sobre-autorizaría.
     orphan_access_removable: bool,
 }
 
 /// Decide, para la capacidad pedida, bajo qué clave vive su token, con qué
 /// capacidades lo comparte y qué alcances pedir al refrescarlo.
 ///
-/// La cuenta se mira entera: si todas sus capacidades caen en el mismo recurso
-/// (o ninguno), un token por cuenta alcanza y se usa la clave de siempre. Sólo
-/// cuando la cuenta mezcla recursos —el correo por IMAP y el calendario por
-/// Graph de Microsoft— se guarda un token por recurso.
+/// La cuenta se mira entera: si todas sus capacidades piden los mismos alcances,
+/// un token por cuenta alcanza y se usa la clave de siempre. En cuanto dos
+/// capacidades piden alcances distintos —correo por IMAP y calendario por Graph,
+/// o calendario y contactos de Graph con permisos distintos— se guarda **un token
+/// por capacidad**, acotado a sus alcances, para que el de una no le dé a su
+/// llamador el permiso de otra.
 fn resource_plan(account: &Account, capability: &CapabilityType) -> ResourcePlan {
-    let resource_de = |cap: &CapabilityType| -> Option<String> {
+    let scopes_de = |cap: &CapabilityType| -> std::collections::BTreeSet<String> {
         account
             .capabilities
             .get(cap)
-            .map(|cfg| resource_of(&scopes_of(cfg)))
-            .unwrap_or(None)
+            .map(scopes_of)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
     };
 
-    // Los recursos distintos de toda la cuenta. Uno solo (o ninguno) significa
-    // que un token por cuenta cubre todo, como hasta ahora.
-    let distintos: std::collections::BTreeSet<Option<String>> =
-        account.capabilities.keys().map(&resource_de).collect();
-    let multi = distintos.len() > 1;
+    // Un token por cuenta alcanza sólo si todas las capacidades piden el mismo
+    // conjunto de alcances: ahí ningún token lleva más de lo que su capacidad
+    // autoriza. En cuanto dos difieren, compartir el token le daría a la de menos
+    // alcances los de la otra —el permiso que no autoriza—, así que cada capacidad
+    // lleva el suyo.
+    let este = scopes_de(capability);
+    let multi = account.capabilities.keys().any(|cap| scopes_de(cap) != este);
 
-    // El `access` del canje es huérfano sólo si la cuenta es multi-recurso y
-    // ninguna capacidad resuelve a `None`: una que lo hiciera guardaría y serviría
-    // su token bajo `access`, el borde de los scopes sin host.
-    let orphan_access_removable = multi && !distintos.contains(&None);
+    // El `access` del canje lleva la unión de todos los alcances. En cuanto la
+    // cuenta guarda un token por capacidad queda huérfano —ninguna se sirve ya de
+    // `access`— y servirlo sobre-autorizaría, así que se borra.
+    let orphan_access_removable = multi;
 
-    let resource = resource_de(capability);
-
-    let access_key = match (multi, resource.as_deref()) {
-        (true, Some(host)) => format!("access:{host}"),
-        _ => "access".to_string(),
+    let access_key = if multi {
+        format!("access:{}", capability.as_id())
+    } else {
+        "access".to_string()
     };
 
-    // El grupo: las capacidades que comparten recurso con la pedida. Con un solo
-    // recurso, todas —comparten el mismo token—.
-    let group: Vec<CapabilityType> = CapabilityType::ALL
-        .into_iter()
-        .filter(|cap| {
-            account.capabilities.contains_key(cap) && (!multi || resource_de(cap) == resource)
-        })
-        .collect();
-
-    let mut scopes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for cap in &group {
-        if let Some(cfg) = account.capabilities.get(cap) {
-            scopes.extend(scopes_of(cfg));
-        }
-    }
+    // El grupo: con un token por capacidad, sólo la pedida comparte su
+    // vencimiento; con el token por cuenta, todas.
+    let group: Vec<CapabilityType> = if multi {
+        vec![*capability]
+    } else {
+        CapabilityType::ALL
+            .into_iter()
+            .filter(|cap| account.capabilities.contains_key(cap))
+            .collect()
+    };
 
     ResourcePlan {
         access_key,
         group,
-        scopes: scopes.into_iter().collect(),
+        scopes: este.into_iter().collect(),
         orphan_access_removable,
     }
 }
@@ -485,26 +466,29 @@ fn token_cacheado_vigente(
 
 /// Un access_token **válido** para la cuenta y capacidad indicadas.
 ///
-/// El token es **por recurso**: Microsoft emite uno distinto para el correo
-/// (`outlook.office.com`) y para calendario/contactos (`graph.microsoft.com`), y
-/// el de uno responde 401 contra el otro. Esta función entrega el del recurso de
-/// la capacidad pedida: si está cacheado y le queda más de cinco minutos de
-/// vida, tal cual; si falta o está por vencer, lo adquiere con el refresh_token
-/// pidiendo sólo los alcances de ese recurso, y lo persiste bajo su clave.
+/// El token es **por capacidad**: el que se le entrega a un llamador lleva sólo
+/// los alcances de la capacidad para la que está autorizado, nunca la unión de
+/// las otras capacidades de la cuenta —si no, un programa con permiso sólo para
+/// `calendar` recibiría un token que también sirve para `contacts` y saltearía su
+/// permiso—. Esta función entrega el de la capacidad pedida: si está cacheado y
+/// le queda más de cinco minutos de vida, tal cual; si falta o está por vencer,
+/// lo adquiere con el refresh_token pidiendo sólo los alcances de esa capacidad,
+/// y lo persiste bajo su clave. Como los alcances de una capacidad son de un solo
+/// host, el token sigue siendo del recurso correcto: Microsoft emite uno distinto
+/// para el correo (`outlook.office.com`) y para Graph (`graph.microsoft.com`), y
+/// el de uno responde 401 contra el otro.
 ///
-/// Una cuenta de **un solo recurso o sin alcances** —Nextcloud con contraseña de
-/// aplicación, o un proveedor de un solo host— sigue con **un token por cuenta**,
-/// sin cambio. Google **no** es uno de esos casos: sus alcances se reparten entre
-/// `mail.google.com` (correo) y `www.googleapis.com` (el resto), así que su token
-/// también se divide por recurso —cada uno acotado al suyo—.
+/// Una cuenta donde **todas las capacidades piden los mismos alcances** —Nextcloud
+/// con contraseña de aplicación, o una cuenta de una sola capacidad— sigue con
+/// **un token por cuenta**, sin cambio: compartirlo no sobre-autoriza a nadie.
 ///
 /// **Refresco serializado por cuenta.** El caso común —token cacheado y vigente—
 /// se resuelve sin candado. Cuando hay que refrescar se toma el candado de la
 /// cuenta (ver [`CANDADOS_POR_CUENTA`]) y se **vuelve a mirar la caché** (doble
-/// chequeo): si otro llamador ya refrescó este recurso mientras esperábamos, se
-/// entrega lo que dejó, sin tocar la red; si lo que estaba refrescando era otro
-/// recurso de la misma cuenta, ahora es el turno de éste y lee el `refresh` ya
-/// rotado. Así cada recurso conserva su token pero los refrescos de una misma
+/// chequeo): si otro llamador ya refrescó esta capacidad mientras esperábamos, se
+/// entrega lo que dejó, sin tocar la red; si lo que estaba refrescando era otra
+/// capacidad de la misma cuenta, ahora es el turno de ésta y lee el `refresh` ya
+/// rotado. Así cada capacidad conserva su token pero los refrescos de una misma
 /// cuenta no compiten por el `refresh` compartido.
 ///
 /// Un `TokenError::Revoked` acá significa que la cuenta hay que reconectarla, y
@@ -536,7 +520,7 @@ pub async fn get_valid_access_token(
     }
 
     tracing::info!(
-        "'{account_id}' necesita un token para el recurso '{}'; refrescando",
+        "'{account_id}' necesita un token bajo la clave '{}'; refrescando",
         plan.access_key
     );
     let frescos = refresh(uid, &cuenta, &config, &plan.scopes).await?;
@@ -569,7 +553,7 @@ async fn refresh(
 
     let refresh_token = RefreshToken::new(refresh_token);
     let mut pedido = cliente.exchange_refresh_token(&refresh_token);
-    // Sólo los alcances de este recurso. Para Microsoft es además lo que decide
+    // Sólo los alcances de esta capacidad. Para Microsoft es además lo que decide
     // para qué recurso vale el token nuevo: sin ellos se obtendría otra vez un
     // token del recurso del canje y el otro seguiría respondiendo 401. Mínimo
     // privilegio: nunca más que lo que la cuenta ya usa para este recurso.
@@ -1356,67 +1340,6 @@ mod tests {
     // en depuración). Comparten ese entorno de proceso, así que se serializan con
     // un candado; cada una usa su propio directorio y su propio uid.
     // -----------------------------------------------------------------------
-
-    /// El recurso OAuth se saca del host de los alcances que son URL. Los
-    /// alcances que no son URL —`offline_access`, `openid`— no aportan host y se
-    /// descartan: están para pedir el refresh_token y la identidad, no apuntan a
-    /// ningún servicio.
-    #[test]
-    fn el_recurso_sale_del_host_de_los_alcances() {
-        let correo = vec![
-            "offline_access".to_string(),
-            "https://outlook.office.com/IMAP.AccessAsUser.All".to_string(),
-            "https://outlook.office.com/SMTP.Send".to_string(),
-        ];
-        assert_eq!(resource_of(&correo).as_deref(), Some("outlook.office.com"));
-
-        let graph = vec![
-            "offline_access".to_string(),
-            "openid".to_string(),
-            "https://graph.microsoft.com/Calendars.Read".to_string(),
-        ];
-        assert_eq!(resource_of(&graph).as_deref(), Some("graph.microsoft.com"));
-    }
-
-    /// Casos borde del parseo de alcances.
-    #[test]
-    fn el_parseo_de_alcances_descarta_lo_que_no_es_url() {
-        // Una contraseña de aplicación no tiene alcances: sin recurso.
-        assert_eq!(resource_of(&[]), None);
-
-        // Los alcances que no son URL —solos o mezclados— no aportan host:
-        // `offline_access` pide el refresh_token y `openid` la identidad, pero
-        // ninguno apunta a un servicio.
-        assert_eq!(resource_of(&["offline_access".to_string()]), None);
-        assert_eq!(resource_of(&["openid".to_string()]), None);
-        assert_eq!(
-            resource_of(&["offline_access".to_string(), "openid".to_string()]),
-            None
-        );
-
-        // Mezclados con una URL, sólo cuenta el host de la URL.
-        assert_eq!(
-            resource_of(&[
-                "openid".to_string(),
-                "offline_access".to_string(),
-                "https://graph.microsoft.com/Calendars.Read".to_string(),
-            ])
-            .as_deref(),
-            Some("graph.microsoft.com")
-        );
-
-        // Varios hosts distintos: ordenados y sin repetir, para que la clave de
-        // caché sea la misma vengan como vengan los alcances.
-        assert_eq!(
-            resource_of(&[
-                "https://outlook.office.com/IMAP.AccessAsUser.All".to_string(),
-                "https://graph.microsoft.com/Calendars.Read".to_string(),
-                "https://graph.microsoft.com/Contacts.Read".to_string(),
-            ])
-            .as_deref(),
-            Some("graph.microsoft.com,outlook.office.com")
-        );
-    }
 
     static TOKEN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
