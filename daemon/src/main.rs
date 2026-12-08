@@ -2321,4 +2321,74 @@ mod tests {
             vec![vec![CapabilityType::Contacts]]
         );
     }
+
+    use crate::protocols::oauth2::FreshTokens;
+
+    fn grant_de(cap: CapabilityType, horas: i64) -> pending::CollectedGrant {
+        pending::CollectedGrant {
+            capabilities: vec![cap],
+            tokens: FreshTokens {
+                access: format!("a-{horas}"),
+                refresh: Some(format!("r-{horas}")),
+                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(horas)),
+            },
+        }
+    }
+
+    /// Con grants pendientes la cuenta no se crea: se abre el primero de la cola y
+    /// quedan los demás.
+    #[test]
+    fn con_grants_pendientes_se_pide_el_proximo_y_queda_el_resto() {
+        let proveedor = proveedor_con_alcances();
+        let (cal, con, dri) = (
+            CapabilityType::Calendar,
+            CapabilityType::Contacts,
+            CapabilityType::Drive,
+        );
+
+        match tras_canjear_grant(&proveedor, vec![vec![con], vec![dri]], &[], None) {
+            TrasGrant::ProximoGrant { capacidades, resto } => {
+                assert_eq!(capacidades, vec![con]);
+                assert_eq!(resto, vec![vec![dri]]);
+            }
+            TrasGrant::CrearCuenta(_) => panic!("faltaban grants y creó la cuenta"),
+        }
+
+        match tras_canjear_grant(&proveedor, vec![vec![cal]], &[], None) {
+            TrasGrant::ProximoGrant { capacidades, resto } => {
+                assert_eq!(capacidades, vec![cal]);
+                assert!(resto.is_empty(), "{resto:?}");
+            }
+            TrasGrant::CrearCuenta(_) => panic!("faltaba un grant y creó la cuenta"),
+        }
+    }
+
+    /// Sin grants pendientes se crea la cuenta: un config por capacidad de todos
+    /// los grants, cada uno con el vencimiento y la identidad de SU grant.
+    #[test]
+    fn sin_grants_pendientes_cada_capacidad_lleva_los_tokens_de_su_grant() {
+        let proveedor = proveedor_con_alcances();
+        let (cal, con) = (CapabilityType::Calendar, CapabilityType::Contacts);
+        let collected = [grant_de(cal, 1), grant_de(con, 5)];
+
+        let TrasGrant::CrearCuenta(configs) =
+            tras_canjear_grant(&proveedor, vec![], &collected, Some("pepe@x.com"))
+        else {
+            panic!("no faltaban grants y no creó la cuenta");
+        };
+
+        assert_eq!(configs.len(), 2, "{configs:?}");
+        for (cap, grant) in [(cal, &collected[0]), (con, &collected[1])] {
+            let config = configs.get(&cap).expect("falta la capacidad");
+            assert_eq!(
+                config["expires_at"],
+                grant.tokens.expires_at.unwrap().to_rfc3339(),
+                "{cap:?} no lleva el vencimiento de su grant"
+            );
+            assert_eq!(config["username"], "pepe@x.com");
+        }
+        assert_ne!(configs[&cal]["expires_at"], configs[&con]["expires_at"]);
+        assert_eq!(configs[&cal]["scopes"], serde_json::json!(["cal"]));
+        assert_eq!(configs[&con]["scopes"], serde_json::json!(["con"]));
+    }
 }
