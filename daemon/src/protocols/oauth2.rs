@@ -243,6 +243,21 @@ fn scopes_of(config: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// El recurso (host) de un conjunto de alcances: el host de sus URLs, ordenados
+/// y sin repetir. La versión anterior partía el token por recurso y lo guardaba
+/// bajo `access:{recurso}`; hoy la partición es por capacidad y esto sólo sirve
+/// para borrar esa clave legada (ver [`persistir`]).
+fn resource_of(scopes: &[String]) -> Option<String> {
+    let mut hosts: Vec<String> = scopes
+        .iter()
+        .filter_map(|alcance| url::Url::parse(alcance).ok())
+        .filter_map(|u| u.host_str().map(str::to_string))
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    (!hosts.is_empty()).then(|| hosts.join(","))
+}
+
 /// Cómo se guarda y se refresca el token de una capacidad.
 struct ResourcePlan {
     /// La clave con la que vive el access_token en el almacén de secretos.
@@ -522,6 +537,20 @@ pub async fn get_valid_access_token(
         return Ok(token);
     }
 
+    // Defensa en profundidad: en una cuenta con token por capacidad
+    // (`orphan_access_removable`), refrescar sin alcances devolvería el token
+    // amplio del canje bajo la clave de esta capacidad, re-introduciendo la
+    // sobre-autorización que este módulo evita. Los `.toml` declaran alcances
+    // para cada capacidad de Graph y Google, así que no debería pasar; si pasa,
+    // es un error de configuración y no un token que se deba emitir.
+    if plan.orphan_access_removable && plan.scopes.is_empty() {
+        return Err(TokenError::Failed(format!(
+            "la capacidad '{}' de '{account_id}' no declara alcances en una cuenta con \
+             varias capacidades; refrescar sin ellos daría un token sobre-autorizado",
+            capability.as_id()
+        )));
+    }
+
     tracing::info!(
         "'{account_id}' necesita un token bajo la clave '{}'; refrescando",
         plan.access_key
@@ -665,13 +694,28 @@ fn persistir(
         )));
     }
 
-    // Con el token ya guardado por recurso, el access_token de alcance amplio del
-    // canje inicial —bajo la clave `access`— quedó huérfano y sin uso: se borra.
-    // Sólo si ninguna capacidad resuelve a recurso `None` (ver
-    // `orphan_access_removable`), porque ese borde sí serviría `access`.
+    // Con el token ya guardado por capacidad, el access_token de alcance amplio
+    // del canje inicial —bajo la clave `access`— quedó huérfano y sin uso: se
+    // borra. Sólo cuando la cuenta guarda un token por capacidad (`multi`, ver
+    // `orphan_access_removable`); si todas comparten alcances, `access` sigue
+    // siendo el token vivo de la cuenta y no se toca.
     if plan.orphan_access_removable {
         SecretStore::remove_secret_in(&AccountDatabase::directory_for(uid), &cuenta.id, "access")
             .map_err(|e| TokenError::Failed(format!("no se pudo borrar el access huérfano: {e}")))?;
+        // Y la clave legada por recurso (`access:graph.microsoft.com`) que
+        // escribía la versión anterior: con la partición por capacidad ya no se
+        // lee, pero quedó en el almacén. Cada capacidad borra la suya en su
+        // primer refresh (quitar una clave que no está es un no-op).
+        if let Some(recurso) = resource_of(&plan.scopes) {
+            SecretStore::remove_secret_in(
+                &AccountDatabase::directory_for(uid),
+                &cuenta.id,
+                &format!("access:{recurso}"),
+            )
+            .map_err(|e| {
+                TokenError::Failed(format!("no se pudo borrar el access:{recurso} legado: {e}"))
+            })?;
+        }
     }
 
     let Some(expira) = frescos.expires_at else {
@@ -2084,6 +2128,165 @@ mod tests {
             pedidos[1].contains("Contacts.Read") && !pedidos[1].contains("Calendars.Read"),
             "el token de contactos lleva alcances que no son suyos: {pedidos:?}"
         );
+    }
+
+    /// alcances que no son URL —`offline_access`, `openid`— no aportan host y se
+    /// descartan: están para pedir el refresh_token y la identidad, no apuntan a
+    /// ningún servicio.
+    #[test]
+    fn el_recurso_sale_del_host_de_los_alcances() {
+        let correo = vec![
+            "offline_access".to_string(),
+            "https://outlook.office.com/IMAP.AccessAsUser.All".to_string(),
+            "https://outlook.office.com/SMTP.Send".to_string(),
+        ];
+        assert_eq!(resource_of(&correo).as_deref(), Some("outlook.office.com"));
+
+        let graph = vec![
+            "offline_access".to_string(),
+            "openid".to_string(),
+            "https://graph.microsoft.com/Calendars.Read".to_string(),
+        ];
+        assert_eq!(resource_of(&graph).as_deref(), Some("graph.microsoft.com"));
+    }
+
+    /// Casos borde del parseo de alcances.
+    #[test]
+    fn el_parseo_de_alcances_descarta_lo_que_no_es_url() {
+        // Una contraseña de aplicación no tiene alcances: sin recurso.
+        assert_eq!(resource_of(&[]), None);
+
+        // Los alcances que no son URL —solos o mezclados— no aportan host:
+        // `offline_access` pide el refresh_token y `openid` la identidad, pero
+        // ninguno apunta a un servicio.
+        assert_eq!(resource_of(&["offline_access".to_string()]), None);
+        assert_eq!(resource_of(&["openid".to_string()]), None);
+        assert_eq!(
+            resource_of(&["offline_access".to_string(), "openid".to_string()]),
+            None
+        );
+
+        // Mezclados con una URL, sólo cuenta el host de la URL.
+        assert_eq!(
+            resource_of(&[
+                "openid".to_string(),
+                "offline_access".to_string(),
+                "https://graph.microsoft.com/Calendars.Read".to_string(),
+            ])
+            .as_deref(),
+            Some("graph.microsoft.com")
+        );
+
+        // Varios hosts distintos: ordenados y sin repetir, para que la clave de
+        // caché sea la misma vengan como vengan los alcances.
+        assert_eq!(
+            resource_of(&[
+                "https://outlook.office.com/IMAP.AccessAsUser.All".to_string(),
+                "https://graph.microsoft.com/Calendars.Read".to_string(),
+                "https://graph.microsoft.com/Contacts.Read".to_string(),
+            ])
+            .as_deref(),
+            Some("graph.microsoft.com,outlook.office.com")
+        );
+    }
+
+    /// Seguridad (S2): en una cuenta con token por capacidad, una capacidad sin
+    /// alcances no se refresca: sin alcances el proveedor devolvería el token amplio
+    /// del canje bajo la clave de esa capacidad.
+    #[tokio::test]
+    async fn una_capacidad_sin_alcances_en_cuenta_multi_no_canjea_token() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let server = fake_token(false).await;
+        let uid = 900_020;
+
+        let pasado = Utc::now() - chrono::Duration::hours(1);
+        let mut caps = HashMap::new();
+        caps.insert(
+            CapabilityType::Email,
+            cap_config(server.port, CORREO, Some(pasado)),
+        );
+        caps.insert(
+            CapabilityType::Calendar,
+            cap_config(server.port, GRAPH, Some(pasado)),
+        );
+        caps.insert(
+            CapabilityType::Contacts,
+            cap_config(server.port, &[], Some(pasado)),
+        );
+        let id = seed(uid, Account::new("Trabajo", "microsoft", caps), "rt-0");
+
+        let r = get_valid_access_token(uid, &id, &CapabilityType::Contacts).await;
+
+        assert!(
+            matches!(r, Err(TokenError::Failed(_))),
+            "una capacidad sin alcances obtuvo token: {r:?}"
+        );
+        assert!(
+            server.pedidos.lock().unwrap().is_empty(),
+            "se hizo un canje para una capacidad sin alcances"
+        );
+    }
+
+    /// La guarda no afecta a la cuenta de una sola capacidad sin alcances (una
+    /// contraseña de aplicación): ahí no hay partición por capacidad.
+    #[tokio::test]
+    async fn una_cuenta_de_una_capacidad_sin_alcances_sigue_obteniendo_token() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let server = fake_token(false).await;
+        let uid = 900_021;
+
+        let pasado = Utc::now() - chrono::Duration::hours(1);
+        let mut caps = HashMap::new();
+        caps.insert(
+            CapabilityType::Email,
+            cap_config(server.port, &[], Some(pasado)),
+        );
+        let id = seed(uid, Account::new("Unica", "microsoft", caps), "rt-0");
+
+        let r = get_valid_access_token(uid, &id, &CapabilityType::Email).await;
+
+        assert!(r.is_ok(), "la cuenta de una capacidad dejó de andar: {r:?}");
+    }
+
+    /// El primer refresh de una capacidad borra la clave legada por recurso
+    /// (`access:graph.microsoft.com`) que escribía la versión anterior.
+    #[tokio::test]
+    async fn el_refresh_borra_la_clave_legada_por_recurso() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let server = fake_token(false).await;
+        let uid = 900_022;
+
+        let pasado = Utc::now() - chrono::Duration::hours(1);
+        let mut caps = HashMap::new();
+        caps.insert(
+            CapabilityType::Email,
+            cap_config(server.port, CORREO, Some(pasado)),
+        );
+        caps.insert(
+            CapabilityType::Calendar,
+            cap_config(server.port, GRAPH, Some(pasado)),
+        );
+        let id = seed(uid, Account::new("Trabajo", "microsoft", caps), "rt-0");
+        SecretStore::store_secret(
+            uid,
+            &id,
+            "access:graph.microsoft.com",
+            "token-viejo-por-host",
+        )
+        .unwrap();
+
+        get_valid_access_token(uid, &id, &CapabilityType::Calendar)
+            .await
+            .unwrap();
+
+        assert!(
+            SecretStore::get_secret(uid, &id, "access:graph.microsoft.com").is_err(),
+            "la clave legada por recurso sigue en el almacén"
+        );
+        assert!(SecretStore::get_secret(uid, &id, "access:calendar").is_ok());
     }
 
     fn cuenta_con(caps: &[(CapabilityType, &[&str])]) -> Account {
