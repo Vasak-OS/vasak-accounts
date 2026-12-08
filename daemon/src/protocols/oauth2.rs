@@ -706,15 +706,23 @@ fn persistir(
         // escribía la versión anterior: con la partición por capacidad ya no se
         // lee, pero quedó en el almacén. Cada capacidad borra la suya en su
         // primer refresh (quitar una clave que no está es un no-op).
+        //
+        // Salvo que el recurso coincida con el id de una capacidad de la cuenta
+        // —un scope con host `calendar`, p. ej.—: ahí `access:calendar` es la
+        // clave VIVA de esa capacidad, no una legada, y borrarla tiraría el token
+        // recién guardado. No la tocamos.
         if let Some(recurso) = resource_of(&plan.scopes) {
-            SecretStore::remove_secret_in(
-                &AccountDatabase::directory_for(uid),
-                &cuenta.id,
-                &format!("access:{recurso}"),
-            )
-            .map_err(|e| {
-                TokenError::Failed(format!("no se pudo borrar el access:{recurso} legado: {e}"))
-            })?;
+            let es_clave_viva = cuenta.capabilities.keys().any(|cap| recurso == cap.as_id());
+            if !es_clave_viva {
+                SecretStore::remove_secret_in(
+                    &AccountDatabase::directory_for(uid),
+                    &cuenta.id,
+                    &format!("access:{recurso}"),
+                )
+                .map_err(|e| {
+                    TokenError::Failed(format!("no se pudo borrar el access:{recurso} legado: {e}"))
+                })?;
+            }
         }
     }
 
@@ -2287,6 +2295,41 @@ mod tests {
             "la clave legada por recurso sigue en el almacén"
         );
         assert!(SecretStore::get_secret(uid, &id, "access:calendar").is_ok());
+    }
+
+    /// Un scope cuyo host coincide con el id de una capacidad (`https://calendar/read`)
+    /// hace que `resource_of` dé `calendar`: `access:calendar` es la clave VIVA de
+    /// esa capacidad, no una legada, y la limpieza no puede borrar el token que
+    /// acaba de guardar.
+    #[tokio::test]
+    async fn el_refresh_no_borra_el_token_vivo_cuando_el_recurso_coincide_con_la_capacidad() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let server = fake_token(false).await;
+        let uid = 900_023;
+
+        let pasado = Utc::now() - chrono::Duration::hours(1);
+        let host_calendar: &[&str] = &["offline_access", "https://calendar/read"];
+        let mut caps = HashMap::new();
+        caps.insert(
+            CapabilityType::Email,
+            cap_config(server.port, CORREO, Some(pasado)),
+        );
+        caps.insert(
+            CapabilityType::Calendar,
+            cap_config(server.port, host_calendar, Some(pasado)),
+        );
+        let id = seed(uid, Account::new("Trabajo", "microsoft", caps), "rt-0");
+
+        let token = get_valid_access_token(uid, &id, &CapabilityType::Calendar)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            SecretStore::get_secret(uid, &id, "access:calendar").unwrap(),
+            token,
+            "la limpieza de la clave legada borró el token vivo de la capacidad"
+        );
     }
 
     fn cuenta_con(caps: &[(CapabilityType, &[&str])]) -> Account {
