@@ -2225,4 +2225,58 @@ mod tests {
         assert!(storage::SecretStore::get_secret_in(&dir, "cuenta-1", "access").is_err());
         std::fs::remove_dir_all(dir).unwrap_or_default();
     }
+
+    /// Un proveedor con tres capacidades: calendario y contactos piden alcances
+    /// distintos; `drive` repite los de calendario.
+    fn proveedor_con_alcances() -> providers::Provider {
+        toml::from_str(
+            r#"
+                id = "p"
+                display_name = "P"
+                auth_url = "https://ejemplo.com/auth"
+                token_url = "https://ejemplo.com/token"
+
+                [scopes]
+                calendar = ["cal"]
+                contacts = ["con"]
+                drive = ["cal"]
+            "#,
+        )
+        .unwrap()
+    }
+
+    /// Alcances distintos: un grant por capacidad, en el orden pedido, para que
+    /// cada refresh_token quede consentido sólo a lo suyo.
+    #[test]
+    fn alcances_distintos_dan_un_grant_por_capacidad() {
+        let grants = plan_de_grants(
+            &proveedor_con_alcances(),
+            &[CapabilityType::Calendar, CapabilityType::Contacts],
+        );
+        assert_eq!(
+            grants,
+            vec![
+                vec![CapabilityType::Calendar],
+                vec![CapabilityType::Contacts]
+            ]
+        );
+    }
+
+    /// Alcances iguales —o una sola capacidad— alcanzan con una sola pantalla de
+    /// consentimiento con todas: compartir no sobre-autoriza.
+    #[test]
+    fn alcances_iguales_o_una_sola_capacidad_dan_un_solo_grant() {
+        let proveedor = proveedor_con_alcances();
+        assert_eq!(
+            plan_de_grants(
+                &proveedor,
+                &[CapabilityType::Calendar, CapabilityType::Drive]
+            ),
+            vec![vec![CapabilityType::Calendar, CapabilityType::Drive]]
+        );
+        assert_eq!(
+            plan_de_grants(&proveedor, &[CapabilityType::Contacts]),
+            vec![vec![CapabilityType::Contacts]]
+        );
+    }
 }

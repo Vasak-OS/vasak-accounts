@@ -2547,4 +2547,252 @@ mod tests {
             "token-fresco"
         );
     }
+
+    /// Siembra una cuenta vencida de dos capacidades con `refresh_*` dados y
+    /// devuelve el id. `por_capacidad` es lo que se guarda bajo `refresh:calendar`;
+    /// `legado` lo que queda bajo `refresh`. Sólo se guardan los que vienen.
+    fn seed_vencida(
+        uid: u32,
+        port: u16,
+        caps: &[(CapabilityType, &[&str])],
+        legado: &str,
+        por_capacidad: Option<&str>,
+    ) -> String {
+        let pasado = Utc::now() - chrono::Duration::hours(1);
+        let capabilities = caps
+            .iter()
+            .map(|(cap, scopes)| (*cap, cap_config(port, scopes, Some(pasado))))
+            .collect();
+        let id = seed(
+            uid,
+            Account::new("Cuenta", "microsoft", capabilities),
+            legado,
+        );
+        if let Some(rt) = por_capacidad {
+            SecretStore::store_secret(uid, &id, "refresh:calendar", rt).unwrap();
+        }
+        id
+    }
+
+    /// Consentimiento por capacidad, ruta de lectura: una cuenta multi con
+    /// `refresh:CAP` se renueva con ESE refresh y el rotado vuelve a esa clave.
+    ///
+    /// El `refresh` legado queda con un valor que el proveedor rechaza: si el
+    /// código lo leyera (como antes de este cambio), el canje volvería
+    /// `invalid_grant` y el refresh de la capacidad no se tocaría.
+    #[tokio::test]
+    async fn una_cuenta_multi_renueva_con_el_refresh_de_su_capacidad() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let server = fake_rotating_token().await;
+        let uid = 900_201;
+
+        let id = seed_vencida(
+            uid,
+            server.port,
+            &[
+                (CapabilityType::Email, CORREO),
+                (CapabilityType::Calendar, GRAPH),
+            ],
+            "rt-legado-invalido",
+            Some("rt-0"),
+        );
+
+        let token = get_valid_access_token(uid, &id, &CapabilityType::Calendar)
+            .await
+            .expect("tiene que renovar con refresh:calendar");
+
+        assert_eq!(
+            server.refreshes.lock().unwrap().clone(),
+            vec!["rt-0".to_string()],
+            "el canje no usó el refresh de la capacidad"
+        );
+        assert_eq!(
+            SecretStore::get_secret(uid, &id, "access:calendar").unwrap(),
+            token
+        );
+        // El rotado vuelve a la clave de la capacidad...
+        assert_eq!(
+            SecretStore::get_secret(uid, &id, "refresh:calendar").unwrap(),
+            "rt-1"
+        );
+        // ...y el legado no se pisa.
+        assert_eq!(
+            SecretStore::get_secret(uid, &id, "refresh").unwrap(),
+            "rt-legado-invalido"
+        );
+    }
+
+    /// Migración: una cuenta multi conectada antes (sin `refresh:CAP`, sólo el
+    /// `refresh` amplio) sigue renovando con `refresh` en vez de caerse con «no
+    /// hay refresh_token». El rotado queda bajo `refresh`, sin inventar
+    /// `refresh:CAP`.
+    #[tokio::test]
+    async fn una_cuenta_multi_sin_refresh_por_capacidad_cae_al_refresh_legado() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let server = fake_rotating_token().await;
+        let uid = 900_202;
+
+        let id = seed_vencida(
+            uid,
+            server.port,
+            &[
+                (CapabilityType::Email, CORREO),
+                (CapabilityType::Calendar, GRAPH),
+            ],
+            "rt-0",
+            None,
+        );
+
+        get_valid_access_token(uid, &id, &CapabilityType::Calendar)
+            .await
+            .expect("la cuenta migrada no puede caerse por no tener refresh:calendar");
+
+        assert_eq!(
+            server.refreshes.lock().unwrap().clone(),
+            vec!["rt-0".to_string()]
+        );
+        assert_eq!(
+            SecretStore::get_secret(uid, &id, "refresh").unwrap(),
+            "rt-1"
+        );
+        assert!(
+            SecretStore::get_secret(uid, &id, "refresh:calendar").is_err(),
+            "la migración no debe inventar un refresh por capacidad"
+        );
+    }
+
+    /// Una cuenta de alcances compartidos (dos capacidades con los mismos) sigue
+    /// con un único `refresh`, aunque exista un `refresh:calendar` suelto.
+    #[tokio::test]
+    async fn una_cuenta_de_alcances_compartidos_sigue_con_un_solo_refresh() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let server = fake_rotating_token().await;
+        let uid = 900_203;
+
+        let id = seed_vencida(
+            uid,
+            server.port,
+            &[
+                (CapabilityType::Calendar, GRAPH),
+                (CapabilityType::Contacts, GRAPH),
+            ],
+            "rt-0",
+            Some("rt-ajeno"),
+        );
+
+        get_valid_access_token(uid, &id, &CapabilityType::Calendar)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            server.refreshes.lock().unwrap().clone(),
+            vec!["rt-0".to_string()],
+            "una cuenta compartida debe renovar con `refresh`"
+        );
+        assert_eq!(
+            SecretStore::get_secret(uid, &id, "refresh").unwrap(),
+            "rt-1"
+        );
+        assert_eq!(
+            SecretStore::get_secret(uid, &id, "refresh:calendar").unwrap(),
+            "rt-ajeno"
+        );
+    }
+
+    /// Una cuenta de una sola capacidad usa `refresh`.
+    #[test]
+    fn una_cuenta_de_una_capacidad_usa_la_clave_refresh() {
+        let sola = cuenta_con(&[(CapabilityType::Calendar, GRAPH)]);
+        assert_eq!(
+            resource_plan(&sola, &CapabilityType::Calendar).refresh_key,
+            "refresh"
+        );
+
+        let multi = cuenta_con(&[
+            (CapabilityType::Email, CORREO),
+            (CapabilityType::Calendar, GRAPH),
+        ]);
+        assert_eq!(
+            resource_plan(&multi, &CapabilityType::Email).refresh_key,
+            "refresh:email"
+        );
+    }
+
+    // `guardar_secretos_de_oauth` vive en `main.rs`, pero escribe en el almacén
+    // real redirigido por `VASAK_ACCOUNTS_TEST_ROOT`, una variable de proceso que
+    // estas pruebas ya se disputan con `TOKEN_TEST_LOCK`. Van acá para tomar el
+    // mismo candado y no pisarse el directorio con las demás.
+
+    fn grant(
+        caps: &[CapabilityType],
+        access: &str,
+        refresh: &str,
+    ) -> crate::pending::CollectedGrant {
+        crate::pending::CollectedGrant {
+            capabilities: caps.to_vec(),
+            tokens: FreshTokens {
+                access: access.into(),
+                refresh: Some(refresh.into()),
+                expires_at: None,
+            },
+        }
+    }
+
+    /// Con varios grants (consentimiento por capacidad) cada capacidad guarda su
+    /// par bajo `access:CAP` / `refresh:CAP`, y no queda un `refresh` único.
+    #[tokio::test]
+    async fn varios_grants_guardan_access_y_refresh_por_capacidad() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let uid = 900_301;
+
+        crate::guardar_secretos_de_oauth(
+            uid,
+            "cuenta-multi",
+            &proveedor(),
+            &[
+                grant(&[CapabilityType::Email], "a-correo", "r-correo"),
+                grant(&[CapabilityType::Calendar], "a-cal", "r-cal"),
+            ],
+        )
+        .unwrap();
+
+        let leer = |clave: &str| SecretStore::get_secret(uid, "cuenta-multi", clave);
+        assert_eq!(leer("access:email").unwrap(), "a-correo");
+        assert_eq!(leer("refresh:email").unwrap(), "r-correo");
+        assert_eq!(leer("access:calendar").unwrap(), "a-cal");
+        assert_eq!(leer("refresh:calendar").unwrap(), "r-cal");
+        assert!(leer("refresh").is_err(), "no puede quedar un refresh único");
+        assert!(leer("access").is_err(), "no puede quedar un access único");
+    }
+
+    /// Con un solo grant —una capacidad, o varias de alcances compartidos— van
+    /// bajo `access` / `refresh`, las claves de siempre.
+    #[tokio::test]
+    async fn un_solo_grant_guarda_access_y_refresh_sin_sufijo() {
+        let _guard = TOKEN_TEST_LOCK.lock().await;
+        let _root = set_test_root();
+        let uid = 900_302;
+
+        crate::guardar_secretos_de_oauth(
+            uid,
+            "cuenta-simple",
+            &proveedor(),
+            &[grant(
+                &[CapabilityType::Calendar, CapabilityType::Contacts],
+                "a-1",
+                "r-1",
+            )],
+        )
+        .unwrap();
+
+        let leer = |clave: &str| SecretStore::get_secret(uid, "cuenta-simple", clave);
+        assert_eq!(leer("access").unwrap(), "a-1");
+        assert_eq!(leer("refresh").unwrap(), "r-1");
+        assert!(leer("refresh:calendar").is_err());
+        assert!(leer("refresh:contacts").is_err());
+    }
 }
