@@ -292,6 +292,23 @@ struct ResourcePlan {
     /// `access`, que además lleva la unión de todos los alcances y servirlo
     /// sobre-autorizaría.
     orphan_access_removable: bool,
+    /// La clave del **refresh_token** con el que se renueva esta capacidad.
+    ///
+    /// `refresh:CAP` cuando la cuenta se conectó con **consentimiento por
+    /// capacidad**: cada capacidad tiene su propio refresh_token, consentido sólo
+    /// a sus alcances, así el token que emite lleva —de verdad, no sólo en el
+    /// pedido— únicamente los de esa capacidad. Es lo que cierra la
+    /// sobre-autorización *dentro de un mismo recurso* (Graph: calendario y
+    /// contactos; Google: +Drive), que acotar el pedido no cierra: el proveedor
+    /// devuelve el conjunto consentido completo del recurso sin importar lo pedido.
+    ///
+    /// `refresh` —el de siempre, uno por cuenta— cuando no hay token por capacidad:
+    /// cuentas de alcances compartidos (una sola capacidad, o contraseña de
+    /// aplicación), y cuentas conectadas antes de que existiera el consentimiento
+    /// por capacidad, que siguen con su refresh amplio hasta reconectar (ver
+    /// [`cargar_plan`]). Compartirlo ahí no sobre-autoriza, o no hay forma de
+    /// acotarlo sin re-consentir.
+    refresh_key: String,
 }
 
 /// Decide, para la capacidad pedida, bajo qué clave vive su token, con qué
@@ -336,6 +353,18 @@ fn resource_plan(account: &Account, capability: &CapabilityType) -> ResourcePlan
         "access".to_string()
     };
 
+    // El refresh_token con el que se renueva. Con consentimiento por capacidad
+    // cada una tiene el suyo (`refresh:CAP`), consentido sólo a sus alcances. Es
+    // un **candidato**: si la cuenta se conectó antes de que esto existiera no hay
+    // token por capacidad guardado y `cargar_plan` lo baja a `refresh` (el amplio
+    // de siempre) para no romperla. Las de alcances compartidos usan `refresh`
+    // directo, donde compartir no sobre-autoriza.
+    let refresh_key = if multi {
+        format!("refresh:{}", capability.as_id())
+    } else {
+        "refresh".to_string()
+    };
+
     // El grupo: con un token por capacidad, sólo la pedida comparte su
     // vencimiento; con el token por cuenta, todas.
     let group: Vec<CapabilityType> = if multi {
@@ -352,6 +381,7 @@ fn resource_plan(account: &Account, capability: &CapabilityType) -> ResourcePlan
         group,
         scopes: este.into_iter().collect(),
         orphan_access_removable,
+        refresh_key,
     }
 }
 
@@ -442,7 +472,20 @@ fn cargar_plan(
         })?
         .clone();
 
-    let plan = resource_plan(&cuenta, capability);
+    let mut plan = resource_plan(&cuenta, capability);
+
+    // Migración: una cuenta conectada antes del consentimiento por capacidad no
+    // tiene `refresh:CAP` guardado, sólo el `refresh` amplio del canje único. Si
+    // el token por capacidad no existe, se renueva con el amplio —la cuenta sigue
+    // andando— hasta que se reconecte con grants por capacidad. El aislamiento
+    // *dentro de un recurso* llega recién al reconectar: un consentimiento ya dado
+    // no se puede acotar sin volver a pedirlo.
+    if plan.refresh_key != "refresh"
+        && SecretStore::get_secret(uid, account_id, &plan.refresh_key).is_err()
+    {
+        plan.refresh_key = "refresh".to_string();
+    }
+
     Ok((cuenta, config, plan))
 }
 
@@ -555,7 +598,7 @@ pub async fn get_valid_access_token(
         "'{account_id}' necesita un token bajo la clave '{}'; refrescando",
         plan.access_key
     );
-    let frescos = refresh(uid, &cuenta, &config, &plan.scopes).await?;
+    let frescos = refresh(uid, &cuenta, &config, &plan.refresh_key, &plan.scopes).await?;
 
     persistir(uid, &cuenta, &plan, &frescos)?;
     Ok(frescos.access)
@@ -571,9 +614,10 @@ async fn refresh(
     uid: u32,
     cuenta: &Account,
     config: &serde_json::Value,
+    refresh_key: &str,
     scopes: &[String],
 ) -> Result<FreshTokens, TokenError> {
-    let refresh_token = SecretStore::get_secret(uid, &cuenta.id, "refresh").map_err(|e| {
+    let refresh_token = SecretStore::get_secret(uid, &cuenta.id, refresh_key).map_err(|e| {
         // No tener refresh_token guardado no es un fallo pasajero: la cuenta no
         // se puede renovar nunca más, así que es exactamente el caso en que hay
         // que volver a autorizar.
@@ -677,7 +721,11 @@ fn persistir(
 ) -> Result<(), TokenError> {
     let mut entries = vec![(plan.access_key.as_str(), frescos.access.as_str())];
     if let Some(refresh) = &frescos.refresh {
-        entries.push(("refresh", refresh.as_str()));
+        // Bajo la misma clave con la que se leyó (ver [`ResourcePlan::refresh_key`]):
+        // el refresh rotado de una capacidad va a `refresh:CAP`, el amplio de una
+        // cuenta compartida o migrada a `refresh`. Así el rotatorio de un solo uso
+        // de cada capacidad no le pisa el refresh a otra.
+        entries.push((plan.refresh_key.as_str(), refresh.as_str()));
     }
     let stored = SecretStore::store_secrets_if_account_exists_in(
         &AccountDatabase::directory_for(uid),
