@@ -266,6 +266,10 @@ pub struct OccurrenceItem {
     /// El objetivo al que pertenece el bloque (`X-VASAK-GOAL`), para agrupar los
     /// bloques de un hábito y contar «2 de 3»; `null` en un evento común.
     pub goal: Option<String>,
+    /// Si el bloque está marcado hecho (`X-VASAK-GOAL-DONE`): el progreso lo cuenta
+    /// y la reubicación mira si un bloque pasado quedó sin hacer. `false` en un
+    /// evento común.
+    pub goal_done: bool,
     /// El color **propio** del evento (`COLOR`, RFC 7986), distinto del del
     /// calendario; `null` si no trae ninguno.
     pub event_color: Option<String>,
@@ -427,7 +431,7 @@ pub fn occurrences_sql(
         "SELECT o.starts_at, o.object_id, o.recurrence_id, o.ends_at, o.all_day,
                 coalesce(t.summary, c.summary), o.calendar_id, k.color, c.zone,
                 c.recurring, c.expansion, c.etag, c.pending_op, pdo.state,
-                c.categories, c.color, c.goal
+                c.categories, c.color, c.goal, c.goal_done
            FROM occurrences o INDEXED BY {index}
            JOIN calendar_objects c ON c.id = o.object_id
            JOIN calendars k ON k.id = o.calendar_id
@@ -560,6 +564,7 @@ fn occurrence_item(
     color: Option<String>,
     categories: Vec<String>,
     goal: Option<String>,
+    goal_done: bool,
     event_color: Option<String>,
     zone: &str,
     recurring: bool,
@@ -587,6 +592,7 @@ fn occurrence_item(
         color,
         categories,
         goal,
+        goal_done,
         event_color,
         recurring,
         shown_once,
@@ -633,6 +639,7 @@ fn stored_occurrences(
             let categories = categories_from_json(&row.get::<_, String>(14).map_err(classify)?);
             let event_color: Option<String> = row.get(15).map_err(classify)?;
             let goal: Option<String> = row.get(16).map_err(classify)?;
+            let goal_done: bool = row.get(17).map_err(classify)?;
             let item = occurrence_item(
                 account_id,
                 start,
@@ -645,6 +652,7 @@ fn stored_occurrences(
                 row.get(7).map_err(classify)?,
                 categories,
                 goal,
+                goal_done,
                 event_color,
                 &zone,
                 row.get(9).map_err(classify)?,
@@ -670,6 +678,7 @@ struct SeriesSource {
     color: Option<String>,
     categories: Vec<String>,
     goal: Option<String>,
+    goal_done: bool,
     event_color: Option<String>,
     /// El ETag guardado de la serie; vacío si todavía no confirmó.
     etag: String,
@@ -691,7 +700,7 @@ fn series_batch(
         .prepare_cached(&format!(
             "SELECT c.id, c.calendar_id, c.raw_ical, c.expanded_from, c.expanded_to,
                     c.summary, c.zone, k.color, c.etag, c.pending_op, pdo.state,
-                    c.categories, c.color, c.goal
+                    c.categories, c.color, c.goal, c.goal_done
                FROM calendar_objects c
                JOIN calendars k ON k.id = c.calendar_id
                LEFT JOIN pending_dav_ops pdo
@@ -744,6 +753,7 @@ fn series_batch(
             categories: categories_from_json(&row.get::<_, String>(11).map_err(classify)?),
             event_color: row.get(12).map_err(classify)?,
             goal: row.get(13).map_err(classify)?,
+            goal_done: row.get(14).map_err(classify)?,
         });
     }
     Ok((batch, false))
@@ -800,6 +810,7 @@ fn expand_into(
             source.color.clone(),
             source.categories.clone(),
             source.goal.clone(),
+            source.goal_done,
             source.event_color.clone(),
             &source.zone,
             // Lo que se expande en el momento es siempre de una serie, y una
@@ -1824,6 +1835,47 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// **`X-VASAK-GOAL-DONE`**: la ocurrencia emite `goal_done` según la marca.
+    #[test]
+    fn las_ocurrencias_traen_si_el_bloque_esta_hecho() {
+        let temp = TempDir::new("occ-hecho");
+        let store = store_with(
+            &temp,
+            &[
+                (
+                    "https://x/c/a.ics",
+                    &tagged(
+                        "a",
+                        "20260926T120000Z",
+                        "X-VASAK-GOAL:m\r\nX-VASAK-GOAL-DONE:true\r\n",
+                    ),
+                ),
+                (
+                    "https://x/c/b.ics",
+                    &tagged(
+                        "b",
+                        "20260926T140000Z",
+                        "X-VASAK-GOAL:m\r\nX-VASAK-GOAL-DONE:false\r\n",
+                    ),
+                ),
+                ("https://x/c/c.ics", &tagged("c", "20260926T160000Z", "")),
+            ],
+        );
+        let Ok(page) = account_occurrences(
+            store.connection(),
+            "cuenta",
+            range("2026-09-26T00:00:00Z", "2026-09-27T00:00:00Z"),
+            None,
+            None,
+            100,
+            &ExpansionLimits::DEFAULT,
+        ) else {
+            panic!("no se pudieron leer las ocurrencias");
+        };
+        let done: Vec<bool> = page.rows.into_iter().map(|(_, i)| i.goal_done).collect();
+        assert_eq!(done, vec![true, false, false]);
     }
 
     /// **`X-VASAK-GOAL`** (`vasak-calendar#10`): el listado y el detalle traen el

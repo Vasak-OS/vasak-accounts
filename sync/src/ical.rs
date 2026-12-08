@@ -815,6 +815,21 @@ pub fn goal_spec_of(component: &Component) -> Option<String> {
         .filter(|spec| !spec.is_empty())
 }
 
+/// Si un bloque de objetivo está marcado **hecho**: el valor de `X-VASAK-GOAL-DONE`
+/// es verdadero (`true` o `1`, sin distinguir mayúsculas). Ausente, vacío o
+/// cualquier otro valor —`false` incluido, con el que la ventana desmarca— es
+/// `false`. Es dato propio de VasakOS (`vasak-calendar#10`), con el que se cuenta
+/// el progreso y se decide si reubicar un bloque perdido.
+pub fn goal_done_of(component: &Component) -> bool {
+    component
+        .first("X-VASAK-GOAL-DONE")
+        .map(|p| {
+            let value = p.value.trim();
+            value.eq_ignore_ascii_case("true") || value == "1"
+        })
+        .unwrap_or(false)
+}
+
 /// Saca los eventos de un iCalendar.
 ///
 /// Sólo `VEVENT`: un calendario trae también tareas y notas, y mostrarlas como
@@ -1444,6 +1459,22 @@ mod tests {
         assert_eq!(goal_of(&event_with("X-VASAK-GOAL:  \r\n")), None);
         assert_eq!(goal_of(&event_with("")), None);
         assert_eq!(goal_spec_of(&event_with("")), None);
+    }
+
+    /// **`X-VASAK-GOAL-DONE`**: `true`/`1` (sin distinguir mayúsculas) es hecho;
+    /// ausente, `false`, vacío u otro valor no.
+    #[test]
+    fn el_bloque_hecho_se_lee_de_la_x_goal_done() {
+        for value in ["true", "TRUE", "True", "1", " true "] {
+            let event = event_with(&format!("X-VASAK-GOAL-DONE:{value}\r\n"));
+            assert!(goal_done_of(&event), "{value:?}");
+        }
+        for value in ["false", "0", "", "si"] {
+            let event = event_with(&format!("X-VASAK-GOAL-DONE:{value}\r\n"));
+            assert!(!goal_done_of(&event), "{value:?}");
+        }
+        assert!(!goal_done_of(&event_with("")));
+        assert!(!goal_done_of(&event_with("X-VASAK-GOAL:g\r\n")));
     }
 
     /// **`COLOR`** (RFC 7986): el token tal cual, sin espacios alrededor; vacío
