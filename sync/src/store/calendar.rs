@@ -190,6 +190,10 @@ pub struct ObjectIndex {
     /// El color propio del evento (`COLOR`, RFC 7986), distinto del del
     /// calendario. `None` si no trae ninguno.
     pub color: Option<String>,
+    /// El objetivo al que pertenece el bloque (`X-VASAK-GOAL`), para agrupar los
+    /// bloques de un hábito y contar «2 de 3» sin re-parsear el crudo por fila.
+    /// `None` en un evento común. Una tarea nunca lleva uno.
+    pub goal: Option<String>,
 }
 
 /// Un objeto para guardar: el crudo, lo derivado y sus ocurrencias.
@@ -355,6 +359,7 @@ fn empty_index() -> ObjectIndex {
         expanded: None,
         titles: Vec::new(),
         categories: Vec::new(),
+        goal: None,
         color: None,
     }
 }
@@ -448,6 +453,7 @@ fn derive_event(
             .collect(),
         categories: ical::categories_of(head),
         color: ical::color_of(head),
+        goal: ical::goal_of(head),
     };
     (index, expansion.occurrences)
 }
@@ -492,6 +498,7 @@ fn derive_task(task: &Component, document: &ical::Document) -> ObjectIndex {
         titles: Vec::new(),
         categories: ical::categories_of(task),
         color: ical::color_of(task),
+        goal: None,
     }
 }
 
@@ -1533,9 +1540,10 @@ fn upsert_object(
             "INSERT INTO calendar_objects
                (calendar_id, href, etag, uid, component, summary, starts_at, ends_at, all_day,
                 recurring, zone, status, priority, completed_at, done, sort_key, span,
-                expansion, expanded_from, expanded_to, categories, color, raw_ical, updated_at)
+                expansion, expanded_from, expanded_to, categories, color, raw_ical, updated_at,
+                goal)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT (calendar_id, href) DO UPDATE SET
                etag = excluded.etag, uid = excluded.uid, component = excluded.component,
                summary = excluded.summary, starts_at = excluded.starts_at,
@@ -1546,7 +1554,7 @@ fn upsert_object(
                expansion = excluded.expansion, expanded_from = excluded.expanded_from,
                expanded_to = excluded.expanded_to, categories = excluded.categories,
                color = excluded.color, raw_ical = excluded.raw_ical,
-               updated_at = excluded.updated_at
+               updated_at = excluded.updated_at, goal = excluded.goal
              RETURNING id",
         )
         .and_then(|mut s| {
@@ -1575,7 +1583,8 @@ fn upsert_object(
                     categories_json(&index.categories),
                     index.color,
                     row.raw_ical,
-                    at
+                    at,
+                    index.goal
                 ],
                 |r| r.get(0),
             )
