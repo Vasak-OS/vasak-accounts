@@ -263,6 +263,13 @@ pub struct OccurrenceItem {
     pub color: Option<String>,
     /// Las categorías del evento (`CATEGORIES`), para agrupar y filtrar.
     pub categories: Vec<String>,
+    /// El objetivo al que pertenece el bloque (`X-VASAK-GOAL`), para agrupar los
+    /// bloques de un hábito y contar «2 de 3»; `null` en un evento común.
+    pub goal: Option<String>,
+    /// Si el bloque está marcado hecho (`X-VASAK-GOAL-DONE`): el progreso lo cuenta
+    /// y la reubicación mira si un bloque pasado quedó sin hacer. `false` en un
+    /// evento común.
+    pub goal_done: bool,
     /// El color **propio** del evento (`COLOR`, RFC 7986), distinto del del
     /// calendario; `null` si no trae ninguno.
     pub event_color: Option<String>,
@@ -424,7 +431,7 @@ pub fn occurrences_sql(
         "SELECT o.starts_at, o.object_id, o.recurrence_id, o.ends_at, o.all_day,
                 coalesce(t.summary, c.summary), o.calendar_id, k.color, c.zone,
                 c.recurring, c.expansion, c.etag, c.pending_op, pdo.state,
-                c.categories, c.color
+                c.categories, c.color, c.goal, c.goal_done
            FROM occurrences o INDEXED BY {index}
            JOIN calendar_objects c ON c.id = o.object_id
            JOIN calendars k ON k.id = o.calendar_id
@@ -556,6 +563,8 @@ fn occurrence_item(
     calendar: i64,
     color: Option<String>,
     categories: Vec<String>,
+    goal: Option<String>,
+    goal_done: bool,
     event_color: Option<String>,
     zone: &str,
     recurring: bool,
@@ -582,6 +591,8 @@ fn occurrence_item(
         floating: floating(zone),
         color,
         categories,
+        goal,
+        goal_done,
         event_color,
         recurring,
         shown_once,
@@ -627,6 +638,8 @@ fn stored_occurrences(
             let op_state: Option<String> = row.get(13).map_err(classify)?;
             let categories = categories_from_json(&row.get::<_, String>(14).map_err(classify)?);
             let event_color: Option<String> = row.get(15).map_err(classify)?;
+            let goal: Option<String> = row.get(16).map_err(classify)?;
+            let goal_done: bool = row.get(17).map_err(classify)?;
             let item = occurrence_item(
                 account_id,
                 start,
@@ -638,6 +651,8 @@ fn stored_occurrences(
                 row.get(6).map_err(classify)?,
                 row.get(7).map_err(classify)?,
                 categories,
+                goal,
+                goal_done,
                 event_color,
                 &zone,
                 row.get(9).map_err(classify)?,
@@ -662,6 +677,8 @@ struct SeriesSource {
     zone: String,
     color: Option<String>,
     categories: Vec<String>,
+    goal: Option<String>,
+    goal_done: bool,
     event_color: Option<String>,
     /// El ETag guardado de la serie; vacío si todavía no confirmó.
     etag: String,
@@ -683,7 +700,7 @@ fn series_batch(
         .prepare_cached(&format!(
             "SELECT c.id, c.calendar_id, c.raw_ical, c.expanded_from, c.expanded_to,
                     c.summary, c.zone, k.color, c.etag, c.pending_op, pdo.state,
-                    c.categories, c.color
+                    c.categories, c.color, c.goal, c.goal_done
                FROM calendar_objects c
                JOIN calendars k ON k.id = c.calendar_id
                LEFT JOIN pending_dav_ops pdo
@@ -735,6 +752,8 @@ fn series_batch(
             op_state: row.get(10).map_err(classify)?,
             categories: categories_from_json(&row.get::<_, String>(11).map_err(classify)?),
             event_color: row.get(12).map_err(classify)?,
+            goal: row.get(13).map_err(classify)?,
+            goal_done: row.get(14).map_err(classify)?,
         });
     }
     Ok((batch, false))
@@ -790,6 +809,8 @@ fn expand_into(
             source.calendar,
             source.color.clone(),
             source.categories.clone(),
+            source.goal.clone(),
+            source.goal_done,
             source.event_color.clone(),
             &source.zone,
             // Lo que se expande en el momento es siempre de una serie, y una
@@ -1221,6 +1242,12 @@ pub struct EventDetail {
     pub categories: Vec<String>,
     /// El color propio del evento (`COLOR`, RFC 7986), o `null`.
     pub event_color: Option<String>,
+    /// El objetivo al que pertenece el bloque (`X-VASAK-GOAL`), o `null`
+    /// (`vasak-calendar#10`).
+    pub goal: Option<String>,
+    /// La especificación del objetivo (`X-VASAK-GOAL-SPEC`, JSON) en el evento
+    /// plantilla, o `null` en un bloque común. La ventana la parsea.
+    pub goal_spec: Option<String>,
     pub recurrence: Option<Recurrence>,
     pub alarms: Vec<AlarmItem>,
     pub organizer: Option<Person>,
@@ -1491,6 +1518,8 @@ pub fn get_event(
             .unwrap_or_default(),
         categories: ical::categories_of(component),
         event_color: ical::color_of(component),
+        goal: ical::goal_of(component),
+        goal_spec: ical::goal_spec_of(component),
         recurrence: recurrence_of(master),
         alarms: alarms_of(component, limits),
         organizer: component.first("ORGANIZER").map(person),
@@ -1806,6 +1835,117 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// **`X-VASAK-GOAL-DONE`**: la ocurrencia emite `goal_done` según la marca.
+    #[test]
+    fn las_ocurrencias_traen_si_el_bloque_esta_hecho() {
+        let temp = TempDir::new("occ-hecho");
+        let store = store_with(
+            &temp,
+            &[
+                (
+                    "https://x/c/a.ics",
+                    &tagged(
+                        "a",
+                        "20260926T120000Z",
+                        "X-VASAK-GOAL:m\r\nX-VASAK-GOAL-DONE:true\r\n",
+                    ),
+                ),
+                (
+                    "https://x/c/b.ics",
+                    &tagged(
+                        "b",
+                        "20260926T140000Z",
+                        "X-VASAK-GOAL:m\r\nX-VASAK-GOAL-DONE:false\r\n",
+                    ),
+                ),
+                ("https://x/c/c.ics", &tagged("c", "20260926T160000Z", "")),
+            ],
+        );
+        let Ok(page) = account_occurrences(
+            store.connection(),
+            "cuenta",
+            range("2026-09-26T00:00:00Z", "2026-09-27T00:00:00Z"),
+            None,
+            None,
+            100,
+            &ExpansionLimits::DEFAULT,
+        ) else {
+            panic!("no se pudieron leer las ocurrencias");
+        };
+        let done: Vec<bool> = page.rows.into_iter().map(|(_, i)| i.goal_done).collect();
+        assert_eq!(done, vec![true, false, false]);
+    }
+
+    /// **`X-VASAK-GOAL`** (`vasak-calendar#10`): el listado y el detalle traen el
+    /// `goal` del bloque; el `goal_spec` sale de la plantilla; un evento común
+    /// trae `None` en los dos.
+    #[test]
+    fn las_ocurrencias_y_el_detalle_traen_el_objetivo() {
+        let temp = TempDir::new("occ-objetivo");
+        let store = store_with(
+            &temp,
+            &[
+                (
+                    "https://x/c/a.ics",
+                    &tagged("a", "20260926T120000Z", "X-VASAK-GOAL:meta-1\r\n"),
+                ),
+                (
+                    "https://x/c/b.ics",
+                    &tagged(
+                        "b",
+                        "20260926T140000Z",
+                        "X-VASAK-GOAL:meta-1\r\nX-VASAK-GOAL-SPEC:{\"n\":3}\r\n",
+                    ),
+                ),
+                ("https://x/c/c.ics", &tagged("c", "20260926T160000Z", "")),
+            ],
+        );
+        let Ok(page) = account_occurrences(
+            store.connection(),
+            "cuenta",
+            range("2026-09-26T00:00:00Z", "2026-09-27T00:00:00Z"),
+            None,
+            None,
+            100,
+            &ExpansionLimits::DEFAULT,
+        ) else {
+            panic!("no se pudieron leer las ocurrencias");
+        };
+        let goals: Vec<(String, Option<String>)> = page
+            .rows
+            .into_iter()
+            .map(|(_, i)| (i.title, i.goal))
+            .collect();
+        assert_eq!(
+            goals,
+            vec![
+                ("Evento a".to_string(), Some("meta-1".to_string())),
+                ("Evento b".to_string(), Some("meta-1".to_string())),
+                ("Evento c".to_string(), None),
+            ]
+        );
+
+        let detail = |id: i64| -> (Option<String>, Option<String>) {
+            let Ok(Some(event)) = get_event(
+                store.connection(),
+                "cuenta",
+                id,
+                None,
+                "",
+                &ExpansionLimits::DEFAULT,
+            ) else {
+                panic!("no se pudo leer el evento");
+            };
+            (event.goal, event.goal_spec)
+        };
+        assert_eq!(detail(1), (Some("meta-1".to_string()), None));
+        assert_eq!(
+            detail(2),
+            (Some("meta-1".to_string()), Some("{\"n\":3}".to_string()))
+        );
+        assert_eq!(detail(3), (None, None));
     }
 
     /// **DTO**: `GetEvent` trae lo mismo, y el JSON que sale lleva las claves

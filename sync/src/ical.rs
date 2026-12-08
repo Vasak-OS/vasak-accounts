@@ -793,6 +793,43 @@ pub fn color_of(component: &Component) -> Option<String> {
         .filter(|color| !color.is_empty())
 }
 
+/// El objetivo al que pertenece un bloque: el valor de `X-VASAK-GOAL` (un UUID),
+/// con el que VasakOS marca los bloques de un hábito (`vasak-calendar#10`). Se lee
+/// la primera —no la plantilla `X-VASAK-GOAL-SPEC`, que es un nombre distinto— se
+/// deshace el escape de texto y se recorta. Vacío o ausente es `None`.
+pub fn goal_of(component: &Component) -> Option<String> {
+    component
+        .first("X-VASAK-GOAL")
+        .map(|p| visible(&unescape_text(p.value.trim()), MAX_TEXT))
+        .filter(|goal| !goal.is_empty())
+}
+
+/// La especificación de un objetivo —el JSON de `X-VASAK-GOAL-SPEC` con cuántas
+/// veces por período, la duración del bloque y los horarios— que vive en el evento
+/// **plantilla** (`vasak-calendar#10`). Se deshace el escape de texto y se recorta;
+/// la ventana lo parsea. Vacío o ausente es `None` (un bloque común no lo lleva).
+pub fn goal_spec_of(component: &Component) -> Option<String> {
+    component
+        .first("X-VASAK-GOAL-SPEC")
+        .map(|p| visible(&unescape_text(p.value.trim()), MAX_TEXT))
+        .filter(|spec| !spec.is_empty())
+}
+
+/// Si un bloque de objetivo está marcado **hecho**: el valor de `X-VASAK-GOAL-DONE`
+/// es verdadero (`true` o `1`, sin distinguir mayúsculas). Ausente, vacío o
+/// cualquier otro valor —`false` incluido, con el que la ventana desmarca— es
+/// `false`. Es dato propio de VasakOS (`vasak-calendar#10`), con el que se cuenta
+/// el progreso y se decide si reubicar un bloque perdido.
+pub fn goal_done_of(component: &Component) -> bool {
+    component
+        .first("X-VASAK-GOAL-DONE")
+        .map(|p| {
+            let value = p.value.trim();
+            value.eq_ignore_ascii_case("true") || value == "1"
+        })
+        .unwrap_or(false)
+}
+
 /// Saca los eventos de un iCalendar.
 ///
 /// Sólo `VEVENT`: un calendario trae también tareas y notas, y mostrarlas como
@@ -1398,6 +1435,46 @@ mod tests {
         let categories = categories_of(&event);
         assert_eq!(categories.len(), 1);
         assert_eq!(categories[0].len(), MAX_TEXT);
+    }
+
+    /// **`X-VASAK-GOAL`**: el valor sin escape ni espacios; el nombre más largo
+    /// `X-VASAK-GOAL-SPEC` no se confunde con él (y al revés); vacío o ausente
+    /// es `None`.
+    #[test]
+    fn el_objetivo_y_su_plantilla_se_leen_sin_confundirse() {
+        let event =
+            event_with("X-VASAK-GOAL:  abc-123 \r\nX-VASAK-GOAL-SPEC:{\"n\":3\\, \"d\":30}\r\n");
+        assert_eq!(goal_of(&event).as_deref(), Some("abc-123"));
+        assert_eq!(goal_spec_of(&event).as_deref(), Some("{\"n\":3, \"d\":30}"));
+
+        // Sólo la plantilla: no hay objetivo.
+        let only_spec = event_with("X-VASAK-GOAL-SPEC:{}\r\n");
+        assert_eq!(goal_of(&only_spec), None);
+        assert_eq!(goal_spec_of(&only_spec).as_deref(), Some("{}"));
+        // Sólo el objetivo: no hay plantilla.
+        let only_goal = event_with("X-VASAK-GOAL:g\r\n");
+        assert_eq!(goal_of(&only_goal).as_deref(), Some("g"));
+        assert_eq!(goal_spec_of(&only_goal), None);
+        // Vacío o ausente.
+        assert_eq!(goal_of(&event_with("X-VASAK-GOAL:  \r\n")), None);
+        assert_eq!(goal_of(&event_with("")), None);
+        assert_eq!(goal_spec_of(&event_with("")), None);
+    }
+
+    /// **`X-VASAK-GOAL-DONE`**: `true`/`1` (sin distinguir mayúsculas) es hecho;
+    /// ausente, `false`, vacío u otro valor no.
+    #[test]
+    fn el_bloque_hecho_se_lee_de_la_x_goal_done() {
+        for value in ["true", "TRUE", "True", "1", " true "] {
+            let event = event_with(&format!("X-VASAK-GOAL-DONE:{value}\r\n"));
+            assert!(goal_done_of(&event), "{value:?}");
+        }
+        for value in ["false", "0", "", "si"] {
+            let event = event_with(&format!("X-VASAK-GOAL-DONE:{value}\r\n"));
+            assert!(!goal_done_of(&event), "{value:?}");
+        }
+        assert!(!goal_done_of(&event_with("")));
+        assert!(!goal_done_of(&event_with("X-VASAK-GOAL:g\r\n")));
     }
 
     /// **`COLOR`** (RFC 7986): el token tal cual, sin espacios alrededor; vacío
