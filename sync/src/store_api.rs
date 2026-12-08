@@ -2459,7 +2459,38 @@ fn event_patch_from(
         categories: string_list_change(obj, "categories")?,
         partstat: partstat_change(obj, "partstat")?,
         my_address: my_address.to_string(),
+        x_props: x_props_from(obj, "x_props")?,
     })
+}
+
+/// Las propiedades `X-` que el cliente pide escribir al crear un evento —VasakOS
+/// marca con ellas sus bloques de objetivo—: ausente no agrega ninguna, un objeto
+/// `{ "X-VASAK-GOAL": "..." }` las fija. El nombre y el valor se validan recién en
+/// el serializer ([`EventPatch::validate`]): un nombre que no es `x-name` o un
+/// valor con control se rechaza ahí, no se filtra en silencio. Cualquier otra
+/// forma —una lista, un valor que no es texto— es un argumento inválido, con texto
+/// fijo que no lleva nada del cuerpo.
+fn x_props_from(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Vec<(String, String)>, StoreError> {
+    match obj.get(key) {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .map(|(name, value)| {
+                value
+                    .as_str()
+                    .map(|text| (name.clone(), text.to_string()))
+                    .ok_or_else(|| {
+                        StoreError::InvalidArgument(format!("cada valor de «{key}» es un texto"))
+                    })
+            })
+            .collect(),
+        Some(_) => Err(StoreError::InvalidArgument(format!(
+            "«{key}» es un objeto de textos"
+        ))),
+    }
 }
 
 /// Cómo cambia una lista de textos —las `categories` de un evento—: ausente no se
@@ -6992,6 +7023,37 @@ mod tests {
         ] {
             assert!(
                 matches!(cambio(body), Err(StoreError::InvalidArgument(_))),
+                "{body} tenía que rechazarse"
+            );
+        }
+    }
+
+    #[test]
+    fn el_parche_de_evento_cablea_las_x_props() {
+        let obj = json_map(r#"{"x_props":{"X-VASAK-GOAL":"g1"}}"#);
+        let patch = event_patch_from(&obj, "a@b.c").unwrap();
+        assert_eq!(
+            patch.x_props,
+            vec![("X-VASAK-GOAL".to_string(), "g1".to_string())]
+        );
+        assert!(!patch.is_empty());
+        // Ausente: ninguna.
+        assert!(event_patch_from(&json_map("{}"), "a@b.c")
+            .unwrap()
+            .x_props
+            .is_empty());
+        // Un valor que no es texto, o algo que no es un objeto, es inválido.
+        for body in [
+            r#"{"x_props":{"X-VASAK-GOAL":1}}"#,
+            r#"{"x_props":{"X-VASAK-GOAL":null}}"#,
+            r#"{"x_props":["X-VASAK-GOAL"]}"#,
+            r#"{"x_props":"X-VASAK-GOAL"}"#,
+        ] {
+            assert!(
+                matches!(
+                    event_patch_from(&json_map(body), "a@b.c"),
+                    Err(StoreError::InvalidArgument(_))
+                ),
                 "{body} tenía que rechazarse"
             );
         }

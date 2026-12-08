@@ -60,6 +60,10 @@ pub enum SerializeError {
     PercentOutOfRange,
     /// La `PRIORITY` de una tarea está fuera de 0..=9.
     PriorityOutOfRange,
+    /// Una propiedad `X-` tiene un nombre que no es un `x-name` válido —no abre
+    /// con `X-`, o trae algo fuera de letras, dígitos y `-`— o un valor con un
+    /// carácter de control. Cualquiera de las dos cosas partiría la línea.
+    InvalidXProp,
 }
 
 impl std::fmt::Display for SerializeError {
@@ -70,6 +74,9 @@ impl std::fmt::Display for SerializeError {
             SerializeError::ControlInField => "un identificador tiene un carácter de control",
             SerializeError::PercentOutOfRange => "el porcentaje de una tarea va de 0 a 100",
             SerializeError::PriorityOutOfRange => "la prioridad de una tarea va de 0 a 9",
+            SerializeError::InvalidXProp => {
+                "una propiedad X- tiene un nombre o un valor que no se permite"
+            }
         })
     }
 }
@@ -230,6 +237,14 @@ pub struct EventPatch {
     pub categories: Change<Vec<String>>,
     pub partstat: Change<Partstat>,
     pub my_address: String,
+    /// Propiedades `X-` (nombre, valor) que se escriben **sólo al crear** el
+    /// evento: VasakOS marca con ellas sus bloques de objetivo (`X-VASAK-GOAL`)
+    /// sin ensuciar ningún campo estándar. Al editar un evento que ya existe no
+    /// se tocan: el recorrido conservador preserva byte a byte toda `X-` que no
+    /// conoce, así que mover un bloque mantiene su marca sola. El nombre y el
+    /// valor vienen del payload del cliente, así que se validan como `x-name` y
+    /// contra caracteres de control antes de escribirlos (ver [`valid_x_name`]).
+    pub x_props: Vec<(String, String)>,
 }
 
 impl EventPatch {
@@ -243,6 +258,7 @@ impl EventPatch {
             && self.end == Change::Leave
             && self.categories == Change::Leave
             && self.partstat == Change::Leave
+            && self.x_props.is_empty()
     }
 
     /// Si el parche toca algo que **el organizador posee** —lo que de verdad
@@ -856,6 +872,27 @@ fn append_number(out: &mut Vec<String>, change: &Change<u8>, done: bool, name: &
     }
 }
 
+/// Si un nombre de propiedad es un `x-name` de iCalendar (RFC 5545 §3.1): abre
+/// con `X-` y sigue sólo con letras, dígitos y `-`. Rechaza el nombre vacío, y de
+/// paso todo lo que partiría la línea en [`render`] —`:`, `;`, un control—, que
+/// es la razón por la que el nombre no se puede tomar del cliente sin filtrar.
+fn valid_x_name(name: &str) -> bool {
+    let rest = match name.get(..2) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("X-") => &name[2..],
+        _ => return false,
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Agrega las propiedades `X-` del parche al crear el evento. El nombre ya se
+/// validó como `x-name` (ver [`EventPatch::validate`]); el valor se escapa y ya
+/// se rechazó el control, así que la línea no se puede partir.
+fn append_x_props(out: &mut Vec<String>, x_props: &[(String, String)]) {
+    for (name, value) in x_props {
+        out.extend(fold(&render(name, &[], &escape_text(value))));
+    }
+}
+
 /// Qué propiedades de un evento ya se reescribieron, para no duplicarlas ni
 /// volver a agregarlas al cerrar.
 #[derive(Default)]
@@ -890,7 +927,21 @@ impl ComponentPatch for EventPatch {
         if let Change::Set(spec) = &self.end {
             validate_date(spec)?;
         }
+        for (name, value) in &self.x_props {
+            if !valid_x_name(name) || has_control(value) {
+                return Err(SerializeError::InvalidXProp);
+            }
+        }
         Ok(())
+    }
+
+    /// Al crear: lo estándar de [`flush_missing`] más las propiedades `X-`. Van
+    /// sólo acá —en el camino de creación—, no en `flush_missing`, para que editar
+    /// un evento que ya las tiene no las duplique: el recorrido conservador ya
+    /// preserva las `X-` byte a byte.
+    fn push_set(&self, out: &mut Vec<String>) {
+        self.flush_missing(out, &Self::Done::default());
+        append_x_props(out, &self.x_props);
     }
 
     fn edit_field(&self, ctx: &mut EditContext, done: &mut Self::Done) -> bool {
@@ -1022,6 +1073,106 @@ mod tests {
     const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:abc\r\n\
         SUMMARY:Reunión\r\nDTSTART:20260915T140000Z\r\nDTEND:20260915T150000Z\r\n\
         SEQUENCE:3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    fn xp(name: &str, value: &str) -> Vec<(String, String)> {
+        vec![(name.to_string(), value.to_string())]
+    }
+
+    /// **`X-VASAK-GOAL` al crear** (`vasak-calendar#10`): el evento nuevo lleva la
+    /// línea con el valor escapado y el documento sigue siendo válido: ninguna
+    /// línea física pasa de 75 octetos y el parser la lee de vuelta.
+    #[test]
+    fn crear_un_evento_escribe_las_x_props_y_el_documento_es_valido() {
+        let goal = "3f2b8c1e-0000-4000-8000-000000000001";
+        let spec = format!("{{\"veces\":3,\"nota\":\"{}\"}}", "a, b; ".repeat(30));
+        let patch = EventPatch {
+            summary: set("Correr"),
+            start: utc("20260915T140000Z"),
+            x_props: vec![
+                ("X-VASAK-GOAL".to_string(), goal.to_string()),
+                ("X-VASAK-GOAL-SPEC".to_string(), spec.clone()),
+            ],
+            ..Default::default()
+        };
+        let out = created("uid-1", "20260901T000000Z", &patch);
+        assert!(out.contains(&format!("X-VASAK-GOAL:{goal}\r\n")), "{out}");
+        assert!(out.contains("X-VASAK-GOAL-SPEC:"), "{out}");
+        assert!(
+            out.lines().all(|l| l.len() <= 75),
+            "línea sin plegar: {out}"
+        );
+        let doc = parse_document(&out);
+        let event = doc.components.iter().find(|c| c.name == "VEVENT").unwrap();
+        assert_eq!(event.first("X-VASAK-GOAL").unwrap().value, goal);
+        // La coma y el punto y coma viajan escapados y se deshacen al leer.
+        assert_eq!(
+            crate::ical::goal_spec_of(event).as_deref(),
+            Some(spec.as_str())
+        );
+    }
+
+    /// **Inyección**: un nombre que no es `x-name` o un valor con control se
+    /// rechaza, no se filtra en silencio ni parte la línea.
+    #[test]
+    fn una_x_prop_con_nombre_o_valor_invalidos_se_rechaza() {
+        for name in [
+            "X-VASAK-GOAL\r\nSUMMARY",
+            "X-VASAK-GOAL\nSUMMARY",
+            "FOO",
+            "X-",
+            "",
+            "X-A=B",
+            "X-A:B",
+            "X-A;B",
+            "X-Ñ",
+        ] {
+            let patch = EventPatch {
+                x_props: xp(name, "v"),
+                ..Default::default()
+            };
+            assert_eq!(
+                new_event("u", "20260901T000000Z", &patch),
+                Err(SerializeError::InvalidXProp),
+                "{name:?} tenía que rechazarse"
+            );
+        }
+        for value in ["a\rb", "a\nb", "a\r\nSUMMARY:pwn", "a\u{7}b"] {
+            let patch = EventPatch {
+                x_props: xp("X-VASAK-GOAL", value),
+                ..Default::default()
+            };
+            assert_eq!(
+                new_event("u", "20260901T000000Z", &patch),
+                Err(SerializeError::InvalidXProp),
+                "{value:?} tenía que rechazarse"
+            );
+        }
+    }
+
+    /// **Editar no escribe `x_props`**: el recorrido conservador deja la `X-` que
+    /// el evento ya tenía, una sola vez, aunque el parche traiga la misma.
+    #[test]
+    fn editar_conserva_la_x_vasak_goal_sin_duplicarla() {
+        let raw = "BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Bloque\r\n\
+            X-VASAK-GOAL:abc-123\r\nDTSTART:20260915T140000Z\r\nEND:VEVENT\r\n";
+        let patch = EventPatch {
+            start: utc("20260916T150000Z"),
+            x_props: xp("X-VASAK-GOAL", "abc-123"),
+            ..Default::default()
+        };
+        let out = edited(raw, &patch);
+        assert_eq!(out.matches("X-VASAK-GOAL:abc-123").count(), 1, "{out}");
+        assert!(out.contains("DTSTART:20260916T150000Z"), "{out}");
+        // Sin `x_props` en el parche, igual se conserva.
+        let out = edited(
+            raw,
+            &EventPatch {
+                start: utc("20260916T150000Z"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.matches("X-VASAK-GOAL:abc-123").count(), 1, "{out}");
+    }
 
     /// **El corazón de la escritura conservadora: lo que no se toca sale igual.**
     /// Se edita sólo el `SUMMARY` y el resto del objeto —`UID`, las fechas, la
