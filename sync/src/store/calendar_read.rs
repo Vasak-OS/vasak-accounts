@@ -1156,6 +1156,11 @@ pub struct Person {
     pub email: String,
     /// La respuesta de un asistente (`accepted`, `declined`, …), o vacío.
     pub status: String,
+    /// El rol del asistente (`CHAIR`, `REQ-PARTICIPANT`, …). `REQ-PARTICIPANT`
+    /// —el default del estándar— cuando el `ATTENDEE` no trae `ROLE`.
+    pub role: String,
+    /// Si el organizador le pide respuesta (`RSVP=TRUE`).
+    pub rsvp: bool,
 }
 
 /// La regla de repetición, en partes para que la aplicación la diga en su
@@ -1256,6 +1261,13 @@ fn person(property: &ical::Property) -> Person {
             .param("PARTSTAT")
             .map(|s| ical::visible(s, 32).to_ascii_lowercase())
             .unwrap_or_default(),
+        role: property
+            .param("ROLE")
+            .map(|r| ical::visible(r, 32).to_ascii_uppercase())
+            .unwrap_or_else(|| "REQ-PARTICIPANT".to_string()),
+        rsvp: property
+            .param("RSVP")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("TRUE")),
     }
 }
 
@@ -2664,6 +2676,34 @@ mod tests {
         .unwrap();
         assert!(d.am_i_attendee);
         assert_eq!(d.my_response, "");
+    }
+
+    /// El rol y el pedido de respuesta de cada asistente salen del `ATTENDEE`;
+    /// sin `ROLE` rige el default del estándar y sin `RSVP` no se pide.
+    #[test]
+    fn el_asistente_trae_su_rol_y_si_se_le_pide_respuesta() {
+        let raw = "BEGIN:VCALENDAR\r\n\
+            BEGIN:VEVENT\r\nUID:r\r\nSUMMARY:Reunión\r\nDTSTART:20260907T090000Z\r\nDURATION:PT1H\r\n\
+            ATTENDEE;ROLE=chair;RSVP=TRUE:mailto:jefa@x.com\r\n\
+            ATTENDEE;CN=Beto:mailto:beto@x.com\r\n\
+            END:VEVENT\r\n\
+            END:VCALENDAR\r\n";
+        let temp = TempDir::new("leer-rol-rsvp");
+        let store = store_with(&temp, &[("https://x/c/r.ics", raw)]);
+        let event = get_event(
+            store.connection(),
+            "cuenta",
+            1,
+            None,
+            "",
+            &ExpansionLimits::DEFAULT,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.attendees[0].role, "CHAIR");
+        assert!(event.attendees[0].rsvp);
+        assert_eq!(event.attendees[1].role, "REQ-PARTICIPANT");
+        assert!(!event.attendees[1].rsvp);
     }
 
     /// Un evento entero, con la repetición en partes, los recordatorios, el
