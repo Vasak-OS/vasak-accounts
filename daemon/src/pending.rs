@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::protocols::oauth2::FreshTokens;
 use crate::storage::CapabilityType;
 
 /// Cuánto vive un flujo sin terminar.
@@ -33,14 +34,50 @@ const TTL: Duration = Duration::from_secs(300);
 /// más de lo que cualquier persona va a tener abiertos.
 const MAX_POR_USUARIO: usize = 10;
 
+/// Lo que entregó un grant de consentimiento ya completado, a la espera de que
+/// terminen los demás para crear la cuenta.
+///
+/// Con **consentimiento por capacidad** una cuenta se conecta con varios grants
+/// —uno por capacidad, cada uno consentido sólo a sus alcances—, y la cuenta se
+/// crea recién al terminar el último. Hasta entonces los tokens de los grants ya
+/// hechos viven acá, en memoria del proceso de root; si el flujo se abandona, el
+/// TTL del pendiente los purga igual que al verifier.
+#[derive(Debug, Clone)]
+pub struct CollectedGrant {
+    /// Las capacidades que cubre este grant: una (consentimiento por capacidad) o
+    /// varias (una sola pantalla para alcances compartidos).
+    pub capabilities: Vec<CapabilityType>,
+    pub tokens: FreshTokens,
+}
+
 /// Un flujo OAuth2 esperando el código de autorización.
+///
+/// Puede ser de **varios grants**: con consentimiento por capacidad se consiente
+/// una capacidad por vez para que su refresh_token quede acotado a sus alcances
+/// (lo que acotar el pedido no logra dentro de un mismo recurso). El flujo
+/// avanza de a un grant: [`Self::grant_capabilities`] es el que se está
+/// consintiendo ahora, [`Self::remaining_grants`] los que faltan, y
+/// [`Self::collected`] lo ya entregado. La cuenta se crea al vaciarse
+/// `remaining_grants`.
 #[derive(Debug, Clone)]
 pub struct OAuthFlow {
     pub provider_id: String,
+    /// Todas las capacidades de la cuenta, para reconstruir el proveedor en cada
+    /// paso. No cambia entre grants.
     pub capabilities: Vec<CapabilityType>,
     pub redirect_uri: String,
     pub verifier: String,
     pub state: String,
+    /// Las capacidades que consiente el grant en curso.
+    pub grant_capabilities: Vec<CapabilityType>,
+    /// Los grants que faltan después de éste, cada uno con sus capacidades. Vacío
+    /// cuando éste es el último (o el único).
+    pub remaining_grants: Vec<Vec<CapabilityType>>,
+    /// Lo que entregaron los grants ya completados.
+    pub collected: Vec<CollectedGrant>,
+    /// La identidad de la cuenta, resuelta con el token del primer grant y
+    /// reusada por los demás: resolverla una vez alcanza y evita pedirla N veces.
+    pub identity: Option<String>,
 }
 
 /// Un inicio de sesión de Nextcloud esperando que la persona lo apruebe.
@@ -293,6 +330,10 @@ mod tests {
                 redirect_uri: "http://127.0.0.1:45321/callback".into(),
                 verifier: "el-verifier".into(),
                 state: "el-state".into(),
+                grant_capabilities: vec![CapabilityType::Calendar],
+                remaining_grants: vec![],
+                collected: vec![],
+                identity: None,
             }),
         )
     }

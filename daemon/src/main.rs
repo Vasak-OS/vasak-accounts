@@ -567,9 +567,26 @@ impl AccountManager {
             );
         }
         let capacidades = filtrado.available;
+        if capacidades.is_empty() {
+            return Err(FdoError::InvalidArgs(
+                "ninguna de las capacidades pedidas está disponible todavía en este proveedor"
+                    .into(),
+            ));
+        }
+
+        // El plan de grants. Con consentimiento por capacidad se consiente **una
+        // capacidad por grant**, para que cada refresh_token quede acotado a sus
+        // alcances: así el token que emite lleva —de verdad, no sólo en el pedido—
+        // sólo los de esa capacidad, lo que acotar el pedido no logra dentro de un
+        // mismo recurso. Cuando todas piden lo mismo (una sola, o alcances
+        // compartidos) una sola pantalla alcanza y no sobre-autoriza.
+        let grants = plan_de_grants(&proveedor, &capacidades);
+        let (primero, resto) = grants
+            .split_first()
+            .expect("capacidades no está vacío, así que plan_de_grants tampoco");
 
         let (auth_url, verifier, state) =
-            protocols::oauth2::authorization_url(&proveedor, &capacidades, &redirect_uri)
+            protocols::oauth2::authorization_url(&proveedor, primero, &redirect_uri)
                 .map_err(|e| FdoError::Failed(e.to_string()))?;
 
         let request_id = self
@@ -580,10 +597,14 @@ impl AccountManager {
                 uid,
                 Flow::OAuth2(OAuthFlow {
                     provider_id: proveedor.id.clone(),
-                    capabilities: capacidades,
+                    capabilities: capacidades.clone(),
                     redirect_uri,
                     verifier,
                     state: state.clone(),
+                    grant_capabilities: primero.clone(),
+                    remaining_grants: resto.to_vec(),
+                    collected: vec![],
+                    identity: None,
                 }),
             ))
             .map_err(FdoError::Failed)?;
@@ -651,41 +672,92 @@ impl AccountManager {
         .await
         .map_err(|e| FdoError::Failed(e.to_string()))?;
 
-        // El nombre que puso la persona, o el del proveedor si dejó el campo
-        // vacío. Sin esto la lista mostraría cuentas sin nombre.
+        // De quién es la cuenta. Se resuelve con el token del primer grant y se
+        // reusa: con consentimiento por capacidad hay varios grants y pedirla en
+        // cada uno serían N llamadas iguales. Que no se resuelva no corta el flujo
+        // —ver `resolve_identity`—, y sólo se avisa una vez, en el primer grant.
+        let identidad = match pendiente.identity {
+            Some(id) => Some(id),
+            None => {
+                let resuelta =
+                    protocols::oauth2::resolve_identity(&proveedor, &frescos.access).await;
+                if resuelta.is_none() {
+                    tracing::warn!(
+                        "cuenta de '{}' conectada sin identidad: las aplicaciones van a \
+                         pedir que se reconecte",
+                        proveedor.id,
+                    );
+                }
+                resuelta
+            }
+        };
+
+        // Este grant, al montón de los ya completados.
+        let mut collected = pendiente.collected;
+        collected.push(pending::CollectedGrant {
+            capabilities: pendiente.grant_capabilities.clone(),
+            tokens: frescos,
+        });
+
+        // ¿Faltan grants, o ya se consintió todo? La decisión y, en el último
+        // grant, el armado del config de cada capacidad viven en `tras_canjear_grant`
+        // —puro, sin D-Bus ni red— para poder probarlos; acá queda sólo el camino de
+        // integración. Si falta consentir, la cuenta no se crea todavía: se abre la
+        // siguiente pantalla y se devuelve su URL con un `request_id` nuevo que
+        // arrastra lo ya juntado (la identidad incluida), así un flujo abandonado a
+        // la mitad no deja una cuenta a medias ni tokens huérfanos en el almacén.
+        let capabilities = match tras_canjear_grant(
+            &proveedor,
+            pendiente.remaining_grants,
+            &collected,
+            identidad.as_deref(),
+        ) {
+            TrasGrant::ProximoGrant { capacidades, resto } => {
+                let (auth_url, verifier, estado) = protocols::oauth2::authorization_url(
+                    &proveedor,
+                    &capacidades,
+                    &pendiente.redirect_uri,
+                )
+                .map_err(|e| FdoError::Failed(e.to_string()))?;
+
+                let nuevo_id = self
+                    .pendientes
+                    .lock()
+                    .await
+                    .insert(PendingAuth::new(
+                        uid,
+                        Flow::OAuth2(OAuthFlow {
+                            provider_id: pendiente.provider_id,
+                            capabilities: pendiente.capabilities,
+                            redirect_uri: pendiente.redirect_uri,
+                            verifier,
+                            state: estado.clone(),
+                            grant_capabilities: capacidades,
+                            remaining_grants: resto,
+                            collected,
+                            identity: identidad,
+                        }),
+                    ))
+                    .map_err(FdoError::Failed)?;
+
+                return serde_json::to_string(&serde_json::json!({
+                    "request_id": nuevo_id,
+                    "auth_url": auth_url,
+                    "state": estado,
+                }))
+                .map_err(|e| FdoError::Failed(format!("Error de serialización: {e}")));
+            }
+            TrasGrant::CrearCuenta(capabilities) => capabilities,
+        };
+
+        // Último grant: se crea la cuenta. El nombre que puso la persona, o el del
+        // proveedor si dejó el campo vacío. Sin esto la lista mostraría cuentas sin
+        // nombre.
         let nombre = if display_name.trim().is_empty() {
             proveedor.display_name.clone()
         } else {
             display_name
         };
-
-        // De quién es la cuenta. Va acá, con el token recién emitido en la mano:
-        // es lo que completa `username` y las direcciones que lo llevan adentro.
-        // Que no se resuelva no corta el flujo — ver `resolve_identity`.
-        let identidad = protocols::oauth2::resolve_identity(&proveedor, &frescos.access).await;
-        if identidad.is_none() {
-            tracing::warn!(
-                "cuenta de '{}' conectada sin identidad: las aplicaciones van a \
-                 pedir que se reconecte",
-                proveedor.id,
-            );
-        }
-
-        let capabilities: HashMap<CapabilityType, serde_json::Value> = pendiente
-            .capabilities
-            .iter()
-            .map(|capacidad| {
-                (
-                    *capacidad,
-                    protocols::oauth2::capability_config(
-                        &proveedor,
-                        capacidad,
-                        &frescos,
-                        identidad.as_deref(),
-                    ),
-                )
-            })
-            .collect();
 
         let account_id = self
             .con_candado(uid, || async {
@@ -698,7 +770,7 @@ impl AccountManager {
                 // Los secretos después de la cuenta: si esto falla, queda una cuenta sin
                 // token que la persona puede borrar y rehacer. Al revés quedarían tokens
                 // huérfanos que nada limpia.
-                guardar_secretos_de_oauth(uid, &account_id, &proveedor, &frescos)?;
+                guardar_secretos_de_oauth(uid, &account_id, &proveedor, &collected)?;
 
                 Ok::<_, FdoError>(account_id)
             })
@@ -1349,23 +1421,128 @@ fn summarize_accounts(
 /// El `client_secret` se guarda con la cuenta y no se lee del catálogo cada vez:
 /// si mañana cambia el archivo de `/etc`, las cuentas ya conectadas siguen
 /// renovándose con el secreto con el que se autorizaron.
+/// Qué hacer después de canjear un grant del consentimiento por capacidad.
+enum TrasGrant {
+    /// Falta consentir: las capacidades del próximo grant y los grants que quedan
+    /// después de ése.
+    ProximoGrant {
+        capacidades: Vec<CapabilityType>,
+        resto: Vec<Vec<CapabilityType>>,
+    },
+    /// Se consintió todo: el config de cada capacidad, listo para crear la cuenta.
+    CrearCuenta(HashMap<CapabilityType, serde_json::Value>),
+}
+
+/// Con los grants ya juntados, decide si falta abrir otra pantalla de
+/// consentimiento o ya se puede crear la cuenta; en el segundo caso arma el
+/// config de cada capacidad con los tokens del grant que la consintió (cada una
+/// con su propio vencimiento y sus propios alcances).
+///
+/// Puro a propósito: ni D-Bus ni red, así la decisión y el armado del config se
+/// prueban sin el camino de integración de `complete_auth` —que necesita bus del
+/// sistema, catálogo de `/etc` y una vuelta de red al proveedor—.
+fn tras_canjear_grant(
+    proveedor: &providers::Provider,
+    remaining_grants: Vec<Vec<CapabilityType>>,
+    collected: &[pending::CollectedGrant],
+    identidad: Option<&str>,
+) -> TrasGrant {
+    match remaining_grants.split_first() {
+        Some((siguiente, resto)) => TrasGrant::ProximoGrant {
+            capacidades: siguiente.to_vec(),
+            resto: resto.to_vec(),
+        },
+        None => {
+            let mut capabilities: HashMap<CapabilityType, serde_json::Value> = HashMap::new();
+            for grant in collected {
+                for capacidad in &grant.capabilities {
+                    capabilities.insert(
+                        *capacidad,
+                        protocols::oauth2::capability_config(
+                            proveedor,
+                            capacidad,
+                            &grant.tokens,
+                            identidad,
+                        ),
+                    );
+                }
+            }
+            TrasGrant::CrearCuenta(capabilities)
+        }
+    }
+}
+
+/// Cómo se reparten las capacidades en pantallas de consentimiento (grants).
+///
+/// Un grant **por capacidad** cuando dos piden alcances distintos: así cada
+/// refresh_token queda consentido sólo a su capacidad, y el token que emite no
+/// lleva los alcances de otra dentro del mismo recurso. Un **solo** grant con
+/// todas cuando piden lo mismo (una sola capacidad, o alcances compartidos):
+/// compartir no sobre-autoriza. Es el mismo criterio `multi` con el que
+/// `resource_plan` decide la clave del token, así lo que se escribe al conectar
+/// es lo que la ruta de lectura busca al refrescar.
+fn plan_de_grants(
+    proveedor: &providers::Provider,
+    capacidades: &[CapabilityType],
+) -> Vec<Vec<CapabilityType>> {
+    let alcances_de = |cap: &CapabilityType| -> std::collections::BTreeSet<String> {
+        proveedor
+            .scopes
+            .get(cap)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
+    let primero = capacidades.first().map(&alcances_de).unwrap_or_default();
+    let multi = capacidades.iter().any(|c| alcances_de(c) != primero);
+    if multi {
+        capacidades.iter().map(|c| vec![*c]).collect()
+    } else {
+        vec![capacidades.to_vec()]
+    }
+}
+
+/// Guarda los secretos de una cuenta OAuth recién conectada: el `client_secret`
+/// si lo hay, y el par access/refresh de cada grant bajo su clave.
+///
+/// Con varios grants (consentimiento por capacidad) cada capacidad guarda su par
+/// bajo `access:CAP`/`refresh:CAP`, para que el refresh de una quede consentido
+/// sólo a sus alcances. Con un solo grant —una capacidad, o alcances
+/// compartidos— van bajo `access`/`refresh`, el de siempre. El criterio
+/// (`collected.len() > 1`) es el mismo `multi` de `resource_plan`, así lo que se
+/// escribe acá es lo que la ruta de lectura busca después.
 fn guardar_secretos_de_oauth(
     uid: u32,
     account_id: &str,
     proveedor: &providers::Provider,
-    frescos: &protocols::oauth2::FreshTokens,
+    collected: &[pending::CollectedGrant],
 ) -> zbus::fdo::Result<()> {
     let guardar = |clave: &str, valor: &str| -> zbus::fdo::Result<()> {
         storage::SecretStore::store_secret(uid, account_id, clave, valor)
             .map_err(|e| FdoError::Failed(format!("Error al guardar '{clave}': {e}")))
     };
 
-    guardar("access", &frescos.access)?;
-    if let Some(refresh) = &frescos.refresh {
-        guardar("refresh", refresh)?;
-    }
     if let Some(secreto) = proveedor.client_secret.as_deref().filter(|s| !s.is_empty()) {
         guardar("client_secret", secreto)?;
+    }
+
+    let multi = collected.len() > 1;
+    for grant in collected {
+        for capacidad in &grant.capabilities {
+            let (clave_access, clave_refresh) = if multi {
+                (
+                    format!("access:{}", capacidad.as_id()),
+                    format!("refresh:{}", capacidad.as_id()),
+                )
+            } else {
+                ("access".to_string(), "refresh".to_string())
+            };
+            guardar(&clave_access, &grant.tokens.access)?;
+            if let Some(refresh) = &grant.tokens.refresh {
+                guardar(&clave_refresh, refresh)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2089,5 +2266,129 @@ mod tests {
         }
         assert!(storage::SecretStore::get_secret_in(&dir, "cuenta-1", "access").is_err());
         std::fs::remove_dir_all(dir).unwrap_or_default();
+    }
+
+    /// Un proveedor con tres capacidades: calendario y contactos piden alcances
+    /// distintos; `drive` repite los de calendario.
+    fn proveedor_con_alcances() -> providers::Provider {
+        toml::from_str(
+            r#"
+                id = "p"
+                display_name = "P"
+                auth_url = "https://ejemplo.com/auth"
+                token_url = "https://ejemplo.com/token"
+
+                [scopes]
+                calendar = ["cal"]
+                contacts = ["con"]
+                drive = ["cal"]
+            "#,
+        )
+        .unwrap()
+    }
+
+    /// Alcances distintos: un grant por capacidad, en el orden pedido, para que
+    /// cada refresh_token quede consentido sólo a lo suyo.
+    #[test]
+    fn alcances_distintos_dan_un_grant_por_capacidad() {
+        let grants = plan_de_grants(
+            &proveedor_con_alcances(),
+            &[CapabilityType::Calendar, CapabilityType::Contacts],
+        );
+        assert_eq!(
+            grants,
+            vec![
+                vec![CapabilityType::Calendar],
+                vec![CapabilityType::Contacts]
+            ]
+        );
+    }
+
+    /// Alcances iguales —o una sola capacidad— alcanzan con una sola pantalla de
+    /// consentimiento con todas: compartir no sobre-autoriza.
+    #[test]
+    fn alcances_iguales_o_una_sola_capacidad_dan_un_solo_grant() {
+        let proveedor = proveedor_con_alcances();
+        assert_eq!(
+            plan_de_grants(
+                &proveedor,
+                &[CapabilityType::Calendar, CapabilityType::Drive]
+            ),
+            vec![vec![CapabilityType::Calendar, CapabilityType::Drive]]
+        );
+        assert_eq!(
+            plan_de_grants(&proveedor, &[CapabilityType::Contacts]),
+            vec![vec![CapabilityType::Contacts]]
+        );
+    }
+
+    use crate::protocols::oauth2::FreshTokens;
+
+    fn grant_de(cap: CapabilityType, horas: i64) -> pending::CollectedGrant {
+        pending::CollectedGrant {
+            capabilities: vec![cap],
+            tokens: FreshTokens {
+                access: format!("a-{horas}"),
+                refresh: Some(format!("r-{horas}")),
+                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(horas)),
+            },
+        }
+    }
+
+    /// Con grants pendientes la cuenta no se crea: se abre el primero de la cola y
+    /// quedan los demás.
+    #[test]
+    fn con_grants_pendientes_se_pide_el_proximo_y_queda_el_resto() {
+        let proveedor = proveedor_con_alcances();
+        let (cal, con, dri) = (
+            CapabilityType::Calendar,
+            CapabilityType::Contacts,
+            CapabilityType::Drive,
+        );
+
+        match tras_canjear_grant(&proveedor, vec![vec![con], vec![dri]], &[], None) {
+            TrasGrant::ProximoGrant { capacidades, resto } => {
+                assert_eq!(capacidades, vec![con]);
+                assert_eq!(resto, vec![vec![dri]]);
+            }
+            TrasGrant::CrearCuenta(_) => panic!("faltaban grants y creó la cuenta"),
+        }
+
+        match tras_canjear_grant(&proveedor, vec![vec![cal]], &[], None) {
+            TrasGrant::ProximoGrant { capacidades, resto } => {
+                assert_eq!(capacidades, vec![cal]);
+                assert!(resto.is_empty(), "{resto:?}");
+            }
+            TrasGrant::CrearCuenta(_) => panic!("faltaba un grant y creó la cuenta"),
+        }
+    }
+
+    /// Sin grants pendientes se crea la cuenta: un config por capacidad de todos
+    /// los grants, cada uno con el vencimiento y la identidad de SU grant.
+    #[test]
+    fn sin_grants_pendientes_cada_capacidad_lleva_los_tokens_de_su_grant() {
+        let proveedor = proveedor_con_alcances();
+        let (cal, con) = (CapabilityType::Calendar, CapabilityType::Contacts);
+        let collected = [grant_de(cal, 1), grant_de(con, 5)];
+
+        let TrasGrant::CrearCuenta(configs) =
+            tras_canjear_grant(&proveedor, vec![], &collected, Some("pepe@x.com"))
+        else {
+            panic!("no faltaban grants y no creó la cuenta");
+        };
+
+        assert_eq!(configs.len(), 2, "{configs:?}");
+        for (cap, grant) in [(cal, &collected[0]), (con, &collected[1])] {
+            let config = configs.get(&cap).expect("falta la capacidad");
+            assert_eq!(
+                config["expires_at"],
+                grant.tokens.expires_at.unwrap().to_rfc3339(),
+                "{cap:?} no lleva el vencimiento de su grant"
+            );
+            assert_eq!(config["username"], "pepe@x.com");
+        }
+        assert_ne!(configs[&cal]["expires_at"], configs[&con]["expires_at"]);
+        assert_eq!(configs[&cal]["scopes"], serde_json::json!(["cal"]));
+        assert_eq!(configs[&con]["scopes"], serde_json::json!(["con"]));
     }
 }
