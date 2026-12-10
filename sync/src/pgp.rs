@@ -779,10 +779,10 @@ fn primary_usable(key: &SignedPublicKey, now: u32) -> bool {
 
     if let Some(expiration) = latest_self_sig
         .and_then(|sig| sig.key_expiration_time())
-        .filter(|d| d.as_secs() != 0)
+        .and_then(|d| d.as_secs())
     {
         let created = key.primary_key.created_at().as_secs();
-        if created.saturating_add(expiration.as_secs()) < now {
+        if created.saturating_add(expiration) < now {
             return false;
         }
     }
@@ -932,19 +932,19 @@ fn binding_expired(
     now: u32,
 ) -> bool {
     // Vencimiento de clave, relativo a la creación de la subclave.
-    if let Some(expiration) = binding.key_expiration_time().filter(|d| d.as_secs() != 0) {
+    if let Some(expiration) = binding.key_expiration_time().and_then(|d| d.as_secs()) {
         let created = subkey.created_at().as_secs();
-        if created.saturating_add(expiration.as_secs()) < now {
+        if created.saturating_add(expiration) < now {
             return true;
         }
     }
     // Vencimiento de la firma de binding, relativo a la creación de la firma.
     if let Some(sig_expiration) = binding
         .signature_expiration_time()
-        .filter(|d| d.as_secs() != 0)
+        .and_then(|d| d.as_secs())
     {
         let sig_created = binding.created().map(|t| t.as_secs()).unwrap_or(0);
-        if sig_created.saturating_add(sig_expiration.as_secs()) < now {
+        if sig_created.saturating_add(sig_expiration) < now {
             return true;
         }
     }
