@@ -1722,7 +1722,8 @@ Content-Type: text/plain\r\n\r\nhola\r\n",
         desfase: u32,
         plazo: u32,
     ) -> pgp::packet::Signature {
-        use pgp::types::Duration as PgpDuration;
+        use pgp::types::ExpirationDuration;
+        use std::num::NonZero;
         let primaria = &secret.primary_key;
         let mut flags = KeyFlags::default();
         flags.set_certify(true);
@@ -1732,9 +1733,12 @@ Content-Type: text/plain\r\n\r\nhola\r\n",
             Subpacket::regular(SubpacketData::SignatureCreationTime(creada)).unwrap(),
             Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
             Subpacket::regular(SubpacketData::IssuerFingerprint(primaria.fingerprint())).unwrap(),
-            Subpacket::regular(SubpacketData::KeyExpirationTime(PgpDuration::from_secs(
-                plazo,
-            )))
+            Subpacket::regular(SubpacketData::KeyExpirationTime(
+                NonZero::new(plazo).map_or(
+                    ExpirationDuration::NoExpiration,
+                    ExpirationDuration::from_secs,
+                ),
+            ))
             .unwrap(),
         ];
         match typ {

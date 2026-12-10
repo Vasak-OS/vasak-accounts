@@ -1019,7 +1019,8 @@ pub(crate) mod tests {
     };
     use pgp::crypto::ecc_curve::ECCCurve;
     use pgp::packet::{KeyFlags, SignatureConfig, Subpacket, SubpacketData};
-    use pgp::types::{CompressionAlgorithm, Duration as PgpDuration};
+    use pgp::types::{CompressionAlgorithm, ExpirationDuration};
+    use std::num::NonZero;
 
     const CLARO: &str =
         "Content-Type: text/plain; charset=utf-8\r\n\r\nSECRETO-DEL-TEST: el lince cena a las ocho";
@@ -1092,10 +1093,7 @@ pub(crate) mod tests {
         ];
         if let Some(segundos) = expiracion {
             config.hashed_subpackets.push(
-                Subpacket::regular(SubpacketData::KeyExpirationTime(PgpDuration::from_secs(
-                    segundos,
-                )))
-                .unwrap(),
+                Subpacket::regular(SubpacketData::KeyExpirationTime(duracion(segundos))).unwrap(),
             );
         }
         config
@@ -1365,6 +1363,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             &RawSessionKey::from(clave),
             alg,
             encryption_subkey(para).unwrap(),
+            false,
         )
         .expect("el PKESK")
         .to_writer_with_header(&mut sobre)
@@ -1911,6 +1910,7 @@ protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=\"S\"\r\n\r\
             &RawSessionKey::from(clave.clone()),
             alg,
             encryption_subkey(para).unwrap(),
+            false,
         )
         .expect("el PKESK")
         .to_writer_with_header(&mut sobre)
@@ -2085,10 +2085,7 @@ Content-Transfer-Encoding: {cte}\r\n\r\n{cuerpo_firma}\r\n--S--\r\n"
         ];
         if let Some(segundos) = expiracion {
             config.hashed_subpackets.push(
-                Subpacket::regular(SubpacketData::KeyExpirationTime(PgpDuration::from_secs(
-                    segundos,
-                )))
-                .unwrap(),
+                Subpacket::regular(SubpacketData::KeyExpirationTime(duracion(segundos))).unwrap(),
             );
         }
         match typ {
@@ -2265,6 +2262,51 @@ Content-Transfer-Encoding: {cte}\r\n\r\n{cuerpo_firma}\r\n--S--\r\n"
     }
 
     // ── E. Expiración cero = nunca expira ──────────────────────────────
+
+    /// Segundos → vencimiento de rPGP 0.22: cero es «nunca expira» (`NoExpiration`),
+    /// no «expiró al crearse».
+    fn duracion(segundos: u32) -> ExpirationDuration {
+        NonZero::new(segundos).map_or(
+            ExpirationDuration::NoExpiration,
+            ExpirationDuration::from_secs,
+        )
+    }
+
+    #[test]
+    fn el_vencimiento_de_la_binding_respeta_los_segundos_exactos_y_cero_no_vence() {
+        let bob = generar(
+            "Bob <bob@vasak.test>",
+            vec![
+                subclave_de_firma(),
+                subclave_de_cifrado(Some(hace_un_ano())),
+            ],
+        );
+        let creada = |p: &SignedPublicKey| p.public_subkeys[1].created_at().as_secs();
+        // Vencimiento de la clave: expira recién pasados exactamente N segundos.
+        let con_n = con_subclave_reatada(&bob, 1, Some(100), false);
+        let (sub, bind) = (
+            &con_n.public_subkeys[1],
+            &con_n.public_subkeys[1].signatures[0],
+        );
+        assert!(!binding_expired(sub, bind, creada(&con_n) + 100));
+        assert!(binding_expired(sub, bind, creada(&con_n) + 101));
+        // Vencimiento de la firma de binding: mismos segundos, medidos desde la firma.
+        let con_firma = con_binding_que_expira(&bob, 1, flags_de_cifrado(), Some(100));
+        let (sub, bind) = (
+            &con_firma.public_subkeys[1],
+            &con_firma.public_subkeys[1].signatures[0],
+        );
+        let firmada = bind.created().unwrap().as_secs();
+        assert!(!binding_expired(sub, bind, firmada + 100));
+        assert!(binding_expired(sub, bind, firmada + 101));
+        // Cero = `NoExpiration`: nunca vence, ni en el futuro más lejano.
+        let cero = con_subclave_reatada(&bob, 1, Some(0), false);
+        let cero_firma = con_binding_que_expira(&bob, 1, flags_de_cifrado(), Some(0));
+        for p in [&cero, &cero_firma] {
+            let (sub, bind) = (&p.public_subkeys[1], &p.public_subkeys[1].signatures[0]);
+            assert!(!binding_expired(sub, bind, u32::MAX));
+        }
+    }
 
     #[test]
     fn una_subclave_con_vencimiento_cero_nunca_expira() {
@@ -2479,10 +2521,7 @@ Content-Transfer-Encoding: {cte}\r\n\r\n{cuerpo_firma}\r\n--S--\r\n"
         ];
         if let Some(segundos) = expiracion {
             config.hashed_subpackets.push(
-                Subpacket::regular(SubpacketData::KeyExpirationTime(PgpDuration::from_secs(
-                    segundos,
-                )))
-                .unwrap(),
+                Subpacket::regular(SubpacketData::KeyExpirationTime(duracion(segundos))).unwrap(),
             );
         }
         config
@@ -2813,10 +2852,7 @@ protocol=\"application/pkcs7-signature\"; boundary=\"S\"\r\n\r\n--S\r\nx\r\n--S-
         config.hashed_subpackets = vec![
             Subpacket::regular(SubpacketData::SignatureCreationTime(futuro)).unwrap(),
             Subpacket::regular(SubpacketData::IssuerFingerprint(primaria.fingerprint())).unwrap(),
-            Subpacket::regular(SubpacketData::KeyExpirationTime(PgpDuration::from_secs(
-                expiracion,
-            )))
-            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyExpirationTime(duracion(expiracion))).unwrap(),
         ];
         match typ {
             SignatureType::Key => config
@@ -2913,10 +2949,8 @@ protocol=\"application/pkcs7-signature\"; boundary=\"S\"\r\n\r\n--S\r\nx\r\n--S-
         ];
         if let Some(segundos) = expiracion_de_la_firma {
             config.hashed_subpackets.push(
-                Subpacket::regular(SubpacketData::SignatureExpirationTime(
-                    PgpDuration::from_secs(segundos),
-                ))
-                .unwrap(),
+                Subpacket::regular(SubpacketData::SignatureExpirationTime(duracion(segundos)))
+                    .unwrap(),
             );
         }
         public.public_subkeys[index].signatures = vec![config
