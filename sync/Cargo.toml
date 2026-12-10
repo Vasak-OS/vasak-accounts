@@ -137,7 +137,7 @@ sha2 = "0.10"
 # bomba de descompresión por bzip2 ni dep de sistema), `large-rsa` (fuera → tope
 # RSA 8192 bits, sano) y `pqc` (fuera → sin post-cuántico). Rechaza fallar
 # abierto ante integridad rota (SEIPD/MDC): ver `pgp.rs`.
-pgp = { version = "0.21.0", default-features = false }
+pgp = { version = "0.22", default-features = false }
 # El generador para cifrar y firmar con rPGP, que toma un `Rng + CryptoRng`. Es
 # la misma versión (0.8) que `pgp` ya trae en el candado, así que no suma crate
 # nueva; `OsRng` lee del generador del sistema operativo, sin estado propio.
