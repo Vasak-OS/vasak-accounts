@@ -238,3 +238,197 @@ fn strip_comments(value: &str) -> String {
 
     salida
 }
+
+#[cfg(test)]
+mod tests {
+    use super::AuthResult::*;
+    use super::*;
+
+    const GMAIL: &str = "mx.google.com;\r\n       dkim=pass header.i=@banco.com header.s=s1 header.b=abc;\r\n       spf=pass (google.com: domain of bob@banco.com designates 1.2.3.4 as permitted sender) smtp.mailfrom=bob@banco.com;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=banco.com";
+
+    const TODOS: [AuthResult; 8] = [
+        Pass, Fail, Softfail, Neutral, None, Temperror, Permerror, Other,
+    ];
+
+    #[test]
+    fn una_cabecera_tipica_de_gmail_da_spf_dkim_y_dmarc() {
+        let a = parse(GMAIL).expect("hay métodos reconocidos");
+        assert_eq!(a.spf, Some(Pass));
+        assert_eq!(a.dkim, Some(Pass));
+        assert_eq!(a.dmarc, Some(Pass));
+    }
+
+    #[test]
+    fn cada_metodo_toma_su_propio_resultado() {
+        let a = parse("srv; spf=softfail smtp.mailfrom=x@y; dkim=neutral; dmarc=fail header.from=y")
+            .unwrap();
+        assert_eq!(a.spf, Some(Softfail));
+        assert_eq!(a.dkim, Some(Neutral));
+        assert_eq!(a.dmarc, Some(Fail));
+    }
+
+    #[test]
+    fn un_metodo_ausente_queda_en_none() {
+        let a = parse("srv; dmarc=fail header.from=banco.com").unwrap();
+        assert_eq!(a.spf, Option::None);
+        assert_eq!(a.dkim, Option::None);
+        assert_eq!(a.dmarc, Some(Fail));
+    }
+
+    #[test]
+    fn los_comentarios_con_punto_y_coma_igual_y_parentesis_no_rompen_el_tokenizado() {
+        let a = parse(
+            "srv; spf=pass (sitio: el dominio de bob@x designa 1.2.3.4; a=b (anidado)) smtp.mailfrom=bob@x; dkim=fail",
+        )
+        .unwrap();
+        assert_eq!(a.spf, Some(Pass));
+        assert_eq!(a.dkim, Some(Fail));
+    }
+
+    #[test]
+    fn un_comentario_no_deja_pasar_un_metodo_falso_escondido_adentro() {
+        // El `;` y el `dmarc=pass` están dentro del comentario: no cuentan.
+        let a = parse("srv; dkim=fail (x; dmarc=pass)").unwrap();
+        assert_eq!(a.dkim, Some(Fail));
+        assert_eq!(a.dmarc, Option::None);
+    }
+
+    #[test]
+    fn un_parentesis_entre_comillas_es_literal_y_no_abre_comentario() {
+        let a = parse("srv; dkim=pass header.i=\"a(b\"; spf=fail smtp.mailfrom=x").unwrap();
+        assert_eq!(a.dkim, Some(Pass));
+        assert_eq!(a.spf, Some(Fail));
+    }
+
+    #[test]
+    fn strip_comments_respeta_comillas_y_escapes() {
+        assert_eq!(strip_comments("a (b) c"), "a   c");
+        assert_eq!(strip_comments("a \"(b)\" c"), "a \"(b)\" c");
+        assert_eq!(strip_comments("a (b \\) c) d"), "a   d");
+        // Cada `)` que cierra deja un espacio: el anidado deja dos.
+        assert_eq!(strip_comments("a (b (c) d) e"), "a    e");
+        // Un `)` suelto afuera de un comentario se conserva.
+        assert_eq!(strip_comments("a ) b"), "a ) b");
+        // Un `\` en texto visible no escapa nada: el `(` que sigue abre comentario.
+        assert_eq!(strip_comments("a\\(b"), "a\\");
+        // Una comilla escapada no cierra la cadena: el `(` que sigue sigue siendo literal.
+        assert_eq!(strip_comments("\"a\\\"(b)\" (c)"), "\"a\"(b)\"  ");
+    }
+
+    #[test]
+    fn un_metodo_repetido_con_un_pass_y_un_fail_queda_en_pass() {
+        let a = parse("srv; dkim=fail header.d=a.com; dkim=pass header.d=b.com").unwrap();
+        assert_eq!(a.dkim, Some(Pass));
+        let b = parse("srv; dkim=pass header.d=a.com; dkim=fail header.d=b.com").unwrap();
+        assert_eq!(b.dkim, Some(Pass));
+    }
+
+    #[test]
+    fn un_metodo_repetido_donde_todos_fallan_queda_en_fail() {
+        let a = parse("srv; dkim=fail header.d=a.com; dkim=fail header.d=b.com").unwrap();
+        assert_eq!(a.dkim, Some(Fail));
+    }
+
+    #[test]
+    fn un_metodo_repetido_con_fail_y_otro_resultado_queda_en_fail() {
+        let a = parse("srv; dkim=neutral; dkim=fail").unwrap();
+        assert_eq!(a.dkim, Some(Fail));
+        let b = parse("srv; dkim=fail; dkim=neutral").unwrap();
+        assert_eq!(b.dkim, Some(Fail));
+    }
+
+    #[test]
+    fn un_metodo_repetido_sin_pass_ni_fail_conserva_el_primero() {
+        let a = parse("srv; dkim=neutral; dkim=temperror").unwrap();
+        assert_eq!(a.dkim, Some(Neutral));
+    }
+
+    #[test]
+    fn un_resultado_desconocido_cae_en_other() {
+        let a = parse("srv; dkim=policy; spf=raro").unwrap();
+        assert_eq!(a.dkim, Some(Other));
+        assert_eq!(a.spf, Some(Other));
+    }
+
+    #[test]
+    fn el_resultado_no_distingue_mayusculas() {
+        let a = parse("srv; DKIM=PASS; Spf=Fail").unwrap();
+        assert_eq!(a.dkim, Some(Pass));
+        assert_eq!(a.spf, Some(Fail));
+    }
+
+    #[test]
+    fn los_metodos_que_no_se_muestran_se_ignoran() {
+        let a = parse("srv; iprev=pass; arc=pass; auth=pass; spf=fail").unwrap();
+        assert_eq!(a.spf, Some(Fail));
+        assert_eq!(a.dkim, Option::None);
+        assert_eq!(a.dmarc, Option::None);
+    }
+
+    #[test]
+    fn la_version_en_el_metodo_se_corta() {
+        let a = parse("srv; dkim/1=pass header.d=a.com").unwrap();
+        assert_eq!(a.dkim, Some(Pass));
+    }
+
+    #[test]
+    fn una_cabecera_sin_spf_dkim_ni_dmarc_no_da_nada() {
+        assert_eq!(parse("srv"), Option::None);
+        assert_eq!(parse("srv; iprev=pass policy.iprev=1.2.3.4"), Option::None);
+        assert_eq!(parse(""), Option::None);
+    }
+
+    #[test]
+    fn los_segmentos_mal_formados_se_saltean_sin_tumbar_el_resto() {
+        // Sin `=`, método vacío y resultado ausente: se ignoran; el último vale.
+        let a = parse("srv; basura; =pass; spf=; dkim=pass").unwrap();
+        assert_eq!(a.spf, Option::None);
+        assert_eq!(a.dkim, Some(Pass));
+    }
+
+    #[test]
+    fn el_authserv_id_no_se_toma_por_un_metodo() {
+        // El primer segmento es el authserv-id aunque parezca `metodo=resultado`.
+        assert_eq!(parse("dkim=pass"), Option::None);
+    }
+
+    #[test]
+    fn el_codigo_de_cada_resultado_se_recupera_igual() {
+        for r in TODOS {
+            assert_eq!(AuthResult::from_code(r.code()), r);
+        }
+    }
+
+    #[test]
+    fn los_codigos_guardados_son_estables_y_distintos() {
+        let codigos: Vec<i64> = TODOS.iter().map(|r| r.code()).collect();
+        assert_eq!(codigos, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn un_codigo_desconocido_cae_en_other() {
+        assert_eq!(AuthResult::from_code(99), Other);
+        assert_eq!(AuthResult::from_code(-1), Other);
+    }
+
+    #[test]
+    fn auth_results_sin_metodos_esta_vacio() {
+        assert!(AuthResults::default().is_empty());
+        assert!(!AuthResults {
+            dmarc: Some(Fail),
+            ..Default::default()
+        }
+        .is_empty());
+    }
+
+    #[test]
+    fn a_la_ventana_solo_llegan_los_metodos_presentes_en_snake_case() {
+        let a = AuthResults {
+            spf: Some(Softfail),
+            dkim: Option::None,
+            dmarc: Some(Pass),
+        };
+        let json = serde_json::to_value(a).unwrap();
+        assert_eq!(json, serde_json::json!({"spf": "softfail", "dmarc": "pass"}));
+    }
+}
