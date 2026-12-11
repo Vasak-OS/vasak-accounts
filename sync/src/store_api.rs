@@ -3483,6 +3483,9 @@ mod tests {
                     pgp_status: None,
                     pgp_signer: None,
                     pgp_encrypted: None,
+                    auth_spf: None,
+                    auth_dkim: None,
+                    auth_dmarc: None,
                 })?;
                 Ok(())
             })
@@ -6748,6 +6751,9 @@ mod tests {
                     pgp_status: None,
                     pgp_signer: None,
                     pgp_encrypted: None,
+                    auth_spf: None,
+                    auth_dkim: None,
+                    auth_dmarc: None,
                 })?;
                 Ok(id)
             })

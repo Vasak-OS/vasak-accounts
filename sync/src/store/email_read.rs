@@ -174,6 +174,11 @@ pub struct MessageFull {
     /// El estado OpenPGP: `None` si no venía ni firmado ni cifrado con PGP; si no, la
     /// firma (clave conocida/desconocida/no verificable) y el cifrado. Ver `pgp`.
     pub pgp: Option<crate::pgp::PgpStatus>,
+    /// La autenticación del remitente (SPF/DKIM/DMARC) que estampó el servidor de
+    /// la persona. `None` si no había cabecera `Authentication-Results` de
+    /// confianza. Ver `auth_results`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<crate::auth_results::AuthResults>,
     pub attachments: Vec<AttachmentSummary>,
     pub flags: Vec<String>,
 }
@@ -573,7 +578,8 @@ impl Store {
                         m.has_attachments, m.size,
                         b.text_body, b.html_body, b.truncated,
                         b.smime_status, b.smime_signer, b.smime_encrypted,
-                        b.pgp_status, b.pgp_signer, b.pgp_encrypted
+                        b.pgp_status, b.pgp_signer, b.pgp_encrypted,
+                        b.auth_spf, b.auth_dkim, b.auth_dmarc
                  FROM messages m
                  JOIN mailboxes mb ON m.mailbox_id = mb.id
                  LEFT JOIN message_bodies b ON m.id = b.message_id
@@ -799,8 +805,32 @@ fn message_full_from_row(row: &Row) -> Result<MessageFull, StoreError> {
             row.get::<_, Option<String>>(26).map_err(classify)?,
             row.get::<_, Option<i64>>(27).map_err(classify)?,
         ),
+        authentication: auth_from_row(
+            row.get::<_, Option<i64>>(28).map_err(classify)?,
+            row.get::<_, Option<i64>>(29).map_err(classify)?,
+            row.get::<_, Option<i64>>(30).map_err(classify)?,
+        ),
         attachments: Vec::new(),
         flags: Vec::new(),
+    })
+}
+
+/// Arma la autenticación del remitente de las tres columnas: `None` si no había
+/// cabecera de confianza (las tres en NULL). Espeja a [`smime_from_row`]; los
+/// códigos los fija [`crate::auth_results::AuthResult`] (migración V20).
+fn auth_from_row(
+    spf: Option<i64>,
+    dkim: Option<i64>,
+    dmarc: Option<i64>,
+) -> Option<crate::auth_results::AuthResults> {
+    if spf.is_none() && dkim.is_none() && dmarc.is_none() {
+        return None;
+    }
+    use crate::auth_results::AuthResult;
+    Some(crate::auth_results::AuthResults {
+        spf: spf.map(AuthResult::from_code),
+        dkim: dkim.map(AuthResult::from_code),
+        dmarc: dmarc.map(AuthResult::from_code),
     })
 }
 
@@ -1102,6 +1132,9 @@ mod tests {
                     pgp_status: None,
                     pgp_signer: None,
                     pgp_encrypted: None,
+                    auth_spf: None,
+                    auth_dkim: None,
+                    auth_dmarc: None,
                 })
                 .unwrap();
         }
@@ -1185,6 +1218,9 @@ mod tests {
                 pgp_status: None,
                 pgp_signer: None,
                 pgp_encrypted: None,
+                auth_spf: None,
+                auth_dkim: None,
+                auth_dmarc: None,
             })
             .unwrap();
         store
@@ -1347,6 +1383,9 @@ mod tests {
                     pgp_status: status,
                     pgp_signer: signer.map(String::from),
                     pgp_encrypted: encrypted,
+                    auth_spf: None,
+                    auth_dkim: None,
+                    auth_dmarc: None,
                 })
                 .unwrap();
         };
@@ -1654,6 +1693,9 @@ mod tests {
                     pgp_status: None,
                     pgp_signer: None,
                     pgp_encrypted: None,
+                    auth_spf: None,
+                    auth_dkim: None,
+                    auth_dmarc: None,
                 })
                 .unwrap();
         }
@@ -2039,6 +2081,9 @@ mod tests {
                 pgp_status: None,
                 pgp_signer: None,
                 pgp_encrypted: None,
+                auth_spf: None,
+                auth_dkim: None,
+                auth_dmarc: None,
             })
             .unwrap();
         let items = store.messages_with("ana@x.com", 10).unwrap();
@@ -2133,5 +2178,139 @@ mod tests {
         let items = store.messages_with("ana@x.com", 10).unwrap();
         let subjects: Vec<&str> = items.iter().map(|i| i.subject.as_str()).collect();
         assert_eq!(subjects, vec!["exacta 2", "exacta 1"]);
+    }
+
+    // ---- Autenticación del remitente (Authentication-Results) ----
+
+    /// Baja `raw` como lo hace la ingesta (`opened_rows_decrypting`), lo guarda con
+    /// `write_body` y lo lee como la ventana (`get_message`). Devuelve la
+    /// autenticación que llega.
+    fn autenticacion_de(raw: &str) -> Option<crate::auth_results::AuthResults> {
+        let (_temp, mut store, inbox, _sent) = store_with_inbox_and_sent();
+        store
+            .apply_messages(
+                vec![mail(inbox, 1, "ana@x.com", "yo@x.com", "", "s", 1000)],
+                inbox,
+            )
+            .unwrap();
+        let id: i64 = store
+            .connection
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let (body, _) =
+            crate::email_sync::opened_rows_decrypting(id, raw.as_bytes(), false, None, None, &[]);
+        store.upsert_message_body(body).unwrap();
+        store.get_message(id).unwrap().unwrap().authentication
+    }
+
+    #[test]
+    fn la_autenticacion_del_servidor_llega_a_la_ventana() {
+        use crate::auth_results::AuthResult;
+        let raw = "Authentication-Results: miservidor; dmarc=fail header.from=banco.com\r\n\
+                   From: ana@x.com\r\nSubject: s\r\n\r\ncuerpo";
+        let a = autenticacion_de(raw).expect("había cabecera de confianza");
+        assert_eq!(a.dmarc, Some(AuthResult::Fail));
+        assert_eq!(a.spf, None);
+        assert_eq!(a.dkim, None);
+    }
+
+    #[test]
+    fn la_ingesta_guarda_los_codigos_de_spf_dkim_y_dmarc() {
+        let raw = "Authentication-Results: srv; spf=pass; dkim=softfail; dmarc=fail\r\n\
+                   Subject: s\r\n\r\ncuerpo";
+        let (body, _) =
+            crate::email_sync::opened_rows_decrypting(1, raw.as_bytes(), false, None, None, &[]);
+        assert_eq!(body.auth_spf, Some(0));
+        assert_eq!(body.auth_dkim, Some(2));
+        assert_eq!(body.auth_dmarc, Some(1));
+    }
+
+    #[test]
+    fn un_mensaje_sin_authentication_results_no_trae_autenticacion() {
+        let raw = "From: ana@x.com\r\nSubject: s\r\n\r\ncuerpo";
+        assert_eq!(autenticacion_de(raw), None);
+    }
+
+    #[test]
+    fn manda_la_cabecera_de_arriba_y_no_una_falsificada_mas_abajo() {
+        use crate::auth_results::AuthResult;
+        // La de arriba la estampó el servidor (dmarc=fail); la de abajo la metió
+        // quien mandó el correo (dmarc=pass). Gana la de arriba.
+        let raw = "Authentication-Results: miservidor; dmarc=fail header.from=banco.com\r\n\
+                   From: ana@x.com\r\n\
+                   Authentication-Results: falso; dmarc=pass; spf=pass; dkim=pass\r\n\
+                   Subject: s\r\n\r\ncuerpo";
+        let a = autenticacion_de(raw).unwrap();
+        assert_eq!(a.dmarc, Some(AuthResult::Fail));
+        assert_eq!(a.spf, None, "no se mira nada de la cabecera de abajo");
+        assert_eq!(a.dkim, None);
+    }
+
+    #[test]
+    fn volver_a_guardar_el_cuerpo_pisa_la_autenticacion_anterior() {
+        let (_temp, mut store, inbox, _sent) = store_with_inbox_and_sent();
+        store
+            .apply_messages(
+                vec![mail(inbox, 1, "ana@x.com", "yo@x.com", "", "s", 1000)],
+                inbox,
+            )
+            .unwrap();
+        let id: i64 = store
+            .connection
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let guardar = |store: &mut Store, raw: &str| {
+            let (body, _) = crate::email_sync::opened_rows_decrypting(
+                id,
+                raw.as_bytes(),
+                false,
+                None,
+                None,
+                &[],
+            );
+            store.upsert_message_body(body).unwrap();
+        };
+        guardar(&mut store, "Authentication-Results: s; spf=pass\r\n\r\nx");
+        assert!(store
+            .get_message(id)
+            .unwrap()
+            .unwrap()
+            .authentication
+            .is_some());
+        guardar(&mut store, "Subject: s\r\n\r\nx");
+        assert_eq!(store.get_message(id).unwrap().unwrap().authentication, None);
+    }
+
+    #[test]
+    fn la_autenticacion_sale_por_el_bus_solo_con_los_metodos_presentes() {
+        let (_temp, mut store, inbox, _sent) = store_with_inbox_and_sent();
+        store
+            .apply_messages(
+                vec![mail(inbox, 1, "ana@x.com", "yo@x.com", "", "s", 1000)],
+                inbox,
+            )
+            .unwrap();
+        let id: i64 = store
+            .connection
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let wire = |store: &Store| -> serde_json::Value {
+            let m = store.get_message(id).unwrap();
+            let text = super::to_capped_json(&m, super::MAX_MESSAGE_BYTES).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let (body, _) = crate::email_sync::opened_rows_decrypting(
+            id,
+            b"Authentication-Results: s; dmarc=fail\r\n\r\nx",
+            false,
+            None,
+            None,
+            &[],
+        );
+        store.upsert_message_body(body).unwrap();
+        assert_eq!(
+            wire(&store)["authentication"],
+            serde_json::json!({"dmarc": "fail"})
+        );
     }
 }
