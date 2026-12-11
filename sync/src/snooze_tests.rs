@@ -721,13 +721,25 @@ async fn el_productor_atiende_un_pospuesto_que_ya_no_estaba() {
         service: c.service.clone(),
     };
 
-    returner
-        .return_due(ACCOUNT, &snoozed(Some(42), Some(5)))
-        .await;
+    // Una id de mensaje propia, que no usa ninguna otra prueba. El bucle del
+    // productor loguea «no se devolvió el pospuesto «{message_id}»» y varias
+    // pruebas comparten la cuenta `cta` y la id «<abc@x>»; como el `LOGS` de la
+    // captura es global y las tareas de fondo del daemon compartido escriben ahí
+    // en paralelo, un aserto negativo por la frase sola se contamina con las
+    // líneas de otras pruebas. Afinándolo a esta id, sólo lo rompe un reintento
+    // indebido de **este** mensaje, que es lo que la prueba cuida.
+    let gone = SnoozedMessage {
+        message_id: "<ya-no-estaba@x>".into(),
+        ..snoozed(Some(42), Some(5))
+    };
+    returner.return_due(ACCOUNT, &gone).await;
 
     finish(task).await;
     let logs = captured_logs();
-    assert!(!logs.contains("no se devolvió el pospuesto"), "{logs}");
+    assert!(
+        !logs.contains("no se devolvió el pospuesto «<ya-no-estaba@x>»"),
+        "{logs}"
+    );
 }
 
 /// Y el que el servidor no pudo mover (`NO` a mitad de la vuelta) **no** se da
