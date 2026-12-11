@@ -2197,14 +2197,8 @@ mod tests {
             .connection
             .query_row("SELECT id FROM messages", [], |row| row.get(0))
             .unwrap();
-        let (body, _) = crate::email_sync::opened_rows_decrypting(
-            id,
-            raw.as_bytes(),
-            false,
-            None,
-            None,
-            &[],
-        );
+        let (body, _) =
+            crate::email_sync::opened_rows_decrypting(id, raw.as_bytes(), false, None, None, &[]);
         store.upsert_message_body(body).unwrap();
         store.get_message(id).unwrap().unwrap().authentication
     }
@@ -2277,7 +2271,12 @@ mod tests {
             store.upsert_message_body(body).unwrap();
         };
         guardar(&mut store, "Authentication-Results: s; spf=pass\r\n\r\nx");
-        assert!(store.get_message(id).unwrap().unwrap().authentication.is_some());
+        assert!(store
+            .get_message(id)
+            .unwrap()
+            .unwrap()
+            .authentication
+            .is_some());
         guardar(&mut store, "Subject: s\r\n\r\nx");
         assert_eq!(store.get_message(id).unwrap().unwrap().authentication, None);
     }

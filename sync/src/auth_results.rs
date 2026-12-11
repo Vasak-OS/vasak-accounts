@@ -260,8 +260,9 @@ mod tests {
 
     #[test]
     fn cada_metodo_toma_su_propio_resultado() {
-        let a = parse("srv; spf=softfail smtp.mailfrom=x@y; dkim=neutral; dmarc=fail header.from=y")
-            .unwrap();
+        let a =
+            parse("srv; spf=softfail smtp.mailfrom=x@y; dkim=neutral; dmarc=fail header.from=y")
+                .unwrap();
         assert_eq!(a.spf, Some(Softfail));
         assert_eq!(a.dkim, Some(Neutral));
         assert_eq!(a.dmarc, Some(Fail));
@@ -429,6 +430,9 @@ mod tests {
             dmarc: Some(Pass),
         };
         let json = serde_json::to_value(a).unwrap();
-        assert_eq!(json, serde_json::json!({"spf": "softfail", "dmarc": "pass"}));
+        assert_eq!(
+            json,
+            serde_json::json!({"spf": "softfail", "dmarc": "pass"})
+        );
     }
 }
