@@ -550,6 +550,27 @@ pub fn opened_rows_decrypting(
             })
             .collect()
     };
+    // 5) Autenticación del remitente (SPF/DKIM/DMARC). Se lee de las cabeceras del
+    //    mensaje **tal como lo entregó el servidor** (`raw`), no del contenido
+    //    descifrado: la estampa el servidor de entrada de la persona, afuera del
+    //    sobre. `split_headers`/`Headers::get` se quedan con la cabecera
+    //    `Authentication-Results` de **arriba de todo**, la que agrega el
+    //    servidor; cualquier otra más abajo pudo ponerla quien mandó el correo.
+    //    Ver `auth_results`.
+    let (auth_spf, auth_dkim, auth_dmarc) =
+        crate::message::split_headers(&crate::message::as_latin1(raw))
+            .0
+            .get("Authentication-Results")
+            .and_then(crate::auth_results::parse)
+            .map(|a| {
+                (
+                    a.spf.map(|r| r.code()),
+                    a.dkim.map(|r| r.code()),
+                    a.dmarc.map(|r| r.code()),
+                )
+            })
+            .unwrap_or((None, None, None));
+
     (
         MessageBodyRow {
             message_id,
@@ -562,6 +583,9 @@ pub fn opened_rows_decrypting(
             pgp_status,
             pgp_signer,
             pgp_encrypted,
+            auth_spf,
+            auth_dkim,
+            auth_dmarc,
         },
         attachments,
     )

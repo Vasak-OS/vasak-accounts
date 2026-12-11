@@ -889,6 +889,25 @@ const V19: &str = "
 ALTER TABLE calendar_objects ADD COLUMN goal_done INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// v20 (`vasak-mail#96`): la autenticación del remitente (SPF/DKIM/DMARC) que el
+/// servidor de la persona estampó en `Authentication-Results`. Espejo exacto de
+/// cómo se guardan S/MIME (V10/V11) y PGP (V15): un código chico por método.
+///
+/// - **`auth_spf` / `auth_dkim` / `auth_dmarc`**: el resultado de cada método.
+///   NULL si ese método no estaba en la cabecera de confianza; las tres NULL
+///   quieren decir que no había cabecera de confianza que leer. Los códigos los
+///   fija [`crate::auth_results::AuthResult::code`] y **no se reordenan**.
+///
+/// Se calcula al bajar el cuerpo, como la firma: un cuerpo cacheado **antes** de
+/// la V20 queda con estas columnas en NULL y la ventana no muestra autenticación
+/// hasta que se reescriba en la próxima bajada. Como la V15, no hay nada que
+/// rellenar hacia atrás: el crudo ya no está al leer.
+const V20: &str = "
+ALTER TABLE message_bodies ADD COLUMN auth_spf INTEGER;
+ALTER TABLE message_bodies ADD COLUMN auth_dkim INTEGER;
+ALTER TABLE message_bodies ADD COLUMN auth_dmarc INTEGER;
+";
+
 /// Todas las migraciones, en orden.
 pub fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -911,6 +930,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(V17),
         M::up(V18),
         M::up(V19),
+        M::up(V20),
     ])
 }
 

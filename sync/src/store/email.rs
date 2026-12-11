@@ -128,6 +128,13 @@ pub struct MessageBodyRow {
     /// Estado de cifrado PGP: `None` no cifrado, `Some(1)` cifrado y abierto (el
     /// cuerpo guardado es el descifrado), `Some(2)` cifrado, no se pudo abrir.
     pub pgp_encrypted: Option<i64>,
+    /// La autenticación del remitente que estampó el servidor de la persona en
+    /// `Authentication-Results`: SPF, DKIM y DMARC. Cada una es `None` si ese
+    /// método no estaba, o el código de [`crate::auth_results::AuthResult`]. Ver
+    /// migración V20. Se calcula al bajar el cuerpo.
+    pub auth_spf: Option<i64>,
+    pub auth_dkim: Option<i64>,
+    pub auth_dmarc: Option<i64>,
 }
 
 /// Un adjunto de un mensaje.
@@ -207,8 +214,9 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
         .execute(
             "INSERT INTO message_bodies
                  (message_id, text_body, html_body, truncated, smime_status, smime_signer,
-                  smime_encrypted, pgp_status, pgp_signer, pgp_encrypted, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                  smime_encrypted, pgp_status, pgp_signer, pgp_encrypted,
+                  auth_spf, auth_dkim, auth_dmarc, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT (message_id) DO UPDATE SET
                      text_body = excluded.text_body,
                      html_body = excluded.html_body,
@@ -219,6 +227,9 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
                      pgp_status = excluded.pgp_status,
                      pgp_signer = excluded.pgp_signer,
                      pgp_encrypted = excluded.pgp_encrypted,
+                     auth_spf = excluded.auth_spf,
+                     auth_dkim = excluded.auth_dkim,
+                     auth_dmarc = excluded.auth_dmarc,
                      updated_at = excluded.updated_at",
             rusqlite::params![
                 body.message_id,
@@ -231,6 +242,9 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
                 body.pgp_status,
                 body.pgp_signer,
                 body.pgp_encrypted,
+                body.auth_spf,
+                body.auth_dkim,
+                body.auth_dmarc,
                 now(),
             ],
         )
@@ -1068,6 +1082,9 @@ mod tests {
                 pgp_status: None,
                 pgp_signer: None,
                 pgp_encrypted: None,
+                auth_spf: None,
+                auth_dkim: None,
+                auth_dmarc: None,
             })
             .unwrap();
 
@@ -1209,6 +1226,9 @@ mod tests {
                 pgp_status: None,
                 pgp_signer: None,
                 pgp_encrypted: None,
+                auth_spf: None,
+                auth_dkim: None,
+                auth_dmarc: None,
             })
             .unwrap();
 
@@ -1430,6 +1450,9 @@ mod tests {
                 pgp_status: None,
                 pgp_signer: None,
                 pgp_encrypted: None,
+                auth_spf: None,
+                auth_dkim: None,
+                auth_dmarc: None,
             })
             .unwrap();
 
@@ -1602,6 +1625,9 @@ mod tests {
                 pgp_status: None,
                 pgp_signer: None,
                 pgp_encrypted: None,
+                auth_spf: None,
+                auth_dkim: None,
+                auth_dmarc: None,
             })
             .unwrap();
 
@@ -1636,6 +1662,9 @@ mod tests {
                     pgp_status: None,
                     pgp_signer: None,
                     pgp_encrypted: None,
+                    auth_spf: None,
+                    auth_dkim: None,
+                    auth_dmarc: None,
                 },
                 vec![MessageAttachmentRow {
                     message_id: id,
