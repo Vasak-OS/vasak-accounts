@@ -2701,6 +2701,73 @@ pub(crate) mod tests {
         )
     }
 
+    /// Una serie semanal sin `VALARM` en el maestro, con una excepción (el
+    /// lunes 12) que trae su propio `VALARM` de 5 minutos.
+    fn mixed_series(uid: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{uid}\r\n\
+             DTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\n\
+             END:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{uid} movida\r\n\
+             RECURRENCE-ID:20260112T090000Z\r\n\
+             DTSTART:20260112T090000Z\r\nDURATION:PT1H\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    /// vasak-accounts#177: en una serie mixta (maestro sin `VALARM`, una
+    /// excepción con el suyo) el cambio de preferencia llega a las ocurrencias
+    /// del maestro y la excepción conserva su aviso propio.
+    #[test]
+    fn en_una_serie_mixta_el_default_nuevo_llega_al_maestro_y_la_excepcion_conserva_el_suyo() {
+        let temp = TempDir::new("cal-recon-mixta");
+        let events = [("https://x/c/a.ics", mixed_series("a"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        let before = lead_times(&store);
+        assert!(before.len() > 2, "{before:?}");
+        // Orden por comienzo: [lunes 5, lunes 12 (excepción), lunes 19, ...].
+        assert_eq!(before[1], 300, "la excepción trae su VALARM de 5 minutos");
+        assert!(
+            before
+                .iter()
+                .enumerate()
+                .all(|(i, &s)| s == if i == 1 { 300 } else { 900 }),
+            "{before:?}"
+        );
+
+        let rederived = store
+            .reconcile_default_reminders(&limits_with(Some(1800)), u64::MAX)
+            .unwrap();
+
+        assert!(rederived > 0);
+        let after = lead_times(&store);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[1], 300, "la excepción conserva su aviso propio");
+        assert!(
+            after
+                .iter()
+                .enumerate()
+                .all(|(i, &s)| s == if i == 1 { 300 } else { 1800 }),
+            "las del maestro quedan en 1800: {after:?}"
+        );
+    }
+
+    /// Apagar el default en una serie mixta borra el sintético de las
+    /// ocurrencias del maestro y deja el `VALARM` de la excepción.
+    #[test]
+    fn apagar_el_default_en_una_serie_mixta_deja_solo_el_aviso_de_la_excepcion() {
+        let temp = TempDir::new("cal-recon-mixta-apagar");
+        let events = [("https://x/c/a.ics", mixed_series("a"))];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+
+        store
+            .reconcile_default_reminders(&limits_with(None), u64::MAX)
+            .unwrap();
+
+        assert_eq!(lead_times(&store), vec![300]);
+    }
+
     #[test]
     fn apagar_el_aviso_por_defecto_borra_las_alarmas_de_los_eventos_sin_valarm() {
         let temp = TempDir::new("cal-recon-apagar");

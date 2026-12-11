@@ -3738,6 +3738,107 @@ mod tests {
         );
     }
 
+    /// vasak-accounts#177: con un pospuesto activo, reescribir el aviso por
+    /// defecto de esa ocurrencia (le mueve el `fires_at` a una hora anterior al
+    /// pospuesto) no adelanta el cartel: manda el pospuesto, que sale a su hora.
+    #[test]
+    fn reescribir_el_aviso_por_defecto_no_adelanta_a_un_pospuesto_activo() {
+        let temp = TempDir::new("due-pospuesto-reescrito");
+        let mut store = store_with(
+            &temp,
+            &[(
+                "https://x/c/e.ics",
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e\r\nSUMMARY:Evento e\r\n\
+                 DTSTART:20260926T100000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            )],
+        );
+        let limits = |offset| ExpansionLimits {
+            default_reminder: Some(offset),
+            ..ExpansionLimits::DEFAULT
+        };
+        // Aviso por defecto de 10 minutos: suena a las 09:50.
+        store
+            .reconcile_default_reminders(&limits(600), u64::MAX)
+            .unwrap();
+        let fired = at("2026-09-26T09:50:00Z");
+        let snoozed = fired + 300;
+        let (object_id, recurrence_id, position): (i64, i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT object_id, recurrence_id, position FROM alarms",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        store
+            .snooze_reminder(object_id, recurrence_id, position, snoozed, fired)
+            .unwrap();
+
+        // La persona cambia la preferencia a 15 minutos: la alarma sintética
+        // pasa a las 09:45, antes del pospuesto.
+        store
+            .reconcile_default_reminders(&limits(900), u64::MAX)
+            .unwrap();
+        let moved: i64 = store
+            .connection()
+            .query_row("SELECT fires_at FROM alarms", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(moved, at("2026-09-26T09:45:00Z"));
+
+        let from = at("2026-09-26T09:40:00Z");
+        let early = due_reminders(store.connection(), "cuenta", from, snoozed - 1, 50).unwrap();
+        assert!(
+            early.is_empty(),
+            "la alarma reescrita se adelantó al pospuesto: {early:?}"
+        );
+        assert_eq!(
+            next_reminder_at(store.connection(), from).unwrap(),
+            Some(snoozed)
+        );
+
+        // A la hora del pospuesto sale una sola vez, con la hora del pospuesto.
+        let crossed = due_reminders(store.connection(), "cuenta", from, snoozed + 10, 50).unwrap();
+        assert_eq!(crossed.len(), 1, "{crossed:?}");
+        assert_eq!(crossed[0].fires_at, snoozed);
+    }
+
+    /// El pospuesto suprime sólo a su propia alarma: otra ocurrencia de la
+    /// serie, sin pospuesto, sigue sonando a su hora.
+    #[test]
+    fn un_pospuesto_no_suprime_las_alarmas_de_otras_ocurrencias() {
+        let temp = TempDir::new("due-pospuesto-otra-ocurrencia");
+        let store = store_with(
+            &temp,
+            &[("https://x/c/s.ics", &weekly("s", "20260921T100000Z"))],
+        );
+        let (object_id, recurrence_id, position, first_fire): (i64, i64, i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT object_id, recurrence_id, position, fires_at FROM alarms
+                  ORDER BY fires_at LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let snoozed = first_fire + 3600;
+        store
+            .snooze_reminder(object_id, recurrence_id, position, snoozed, first_fire)
+            .unwrap();
+        let second_fire = first_fire + 7 * 86_400;
+
+        let due = due_reminders(
+            store.connection(),
+            "cuenta",
+            first_fire,
+            second_fire + 1,
+            50,
+        )
+        .unwrap();
+        let fires: Vec<i64> = due.iter().map(|d| d.fires_at).collect();
+        assert!(fires.contains(&snoozed), "{fires:?}");
+        assert!(fires.contains(&second_fire), "{fires:?}");
+    }
+
     /// Volver a posponer el mismo recordatorio actualiza la hora (una sola
     /// fila), no duplica el cartel.
     #[test]
