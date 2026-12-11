@@ -2770,6 +2770,42 @@ pub(crate) mod tests {
         );
     }
 
+    /// Un `VEVENT` de otro `UID` dentro del mismo recurso, con un
+    /// `RECURRENCE-ID` que cae justo en una ocurrencia del evento y su propio
+    /// `VALARM`, no es una excepción de esta serie (la expansión lo ignora):
+    /// esa ocurrencia recibe el default nuevo igual que las demás.
+    #[test]
+    fn un_vevent_de_otro_uid_no_excluye_ocurrencias_del_default_nuevo() {
+        let temp = TempDir::new("cal-recon-intruso");
+        let raw = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nSUMMARY:x\r\n\
+             DTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\n\
+             END:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:intruso\r\nSUMMARY:intruso\r\n\
+             RECURRENCE-ID:20260112T090000Z\r\n\
+             DTSTART:20260112T090000Z\r\nDURATION:PT1H\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+            .to_string();
+        let events = [("https://x/c/a.ics", raw)];
+        let (mut store, _) = seeded(&temp, &events, &limits_with(Some(900)));
+        let before = lead_times(&store);
+        assert!(
+            before.len() > 2 && before.iter().all(|&s| s == 900),
+            "{before:?}"
+        );
+
+        store
+            .reconcile_default_reminders(&limits_with(Some(1800)), u64::MAX)
+            .unwrap();
+
+        let after = lead_times(&store);
+        assert_eq!(after.len(), before.len());
+        assert!(
+            after.iter().all(|&s| s == 1800),
+            "una ocurrencia quedó excluida por el VEVENT ajeno: {after:?}"
+        );
+    }
+
     /// Apagar el default en una serie mixta borra el sintético de las
     /// ocurrencias del maestro y deja el `VALARM` de la excepción.
     #[test]
