@@ -831,7 +831,9 @@ impl Store {
     /// del maestro se le re-deriva el default por instancia, excluyendo del borrado
     /// y la reinserción las identidades de esas excepciones (su `recurrence_id`).
     /// Se identifican parseando el `raw_ical` —sin re-expandir— con
-    /// [`override_valarm_rids`].
+    /// [`valarm_layout`], que mira sólo los `VEVENT` del `UID` del recurso y acota
+    /// las excepciones a `max_overrides`, igual que la expansión que pobló
+    /// `occurrences`.
     ///
     /// Devuelve cuántos eventos se recorrieron (0 si la preferencia no cambió, si
     /// todavía no hay nada guardado, o si el resultado pasaría
@@ -884,9 +886,10 @@ impl Store {
         let offset = limits.default_reminder;
         let mut count = 0usize;
         for (id, raw_ical) in events {
+            let layout = valarm_layout(&raw_ical, limits.max_overrides);
             // Un evento cuyo maestro trae `VALARM` no recibe el aviso por defecto en
             // ninguna ocurrencia: se salta entero, sus alarmas son las del `VALARM`.
-            if master_has_valarm(&raw_ical) {
+            if layout.master_has_valarm {
                 continue;
             }
             // En una serie mixta —maestro sin `VALARM`, alguna excepción con la
@@ -898,7 +901,7 @@ impl Store {
             // de `occurrences` ni sus pospuestos. `exclude` es vacío en el caso común
             // (sin excepciones con `VALARM`), donde esto es el borrado + reinserción
             // de siempre.
-            let exclude = override_valarm_rids(&raw_ical);
+            let exclude = layout.override_valarm_rids;
             let mut delete_sql = String::from("DELETE FROM alarms WHERE object_id = ?");
             let mut delete_params: Vec<i64> = vec![id];
             append_recurrence_exclusion(&mut delete_sql, &mut delete_params, &exclude);
@@ -1443,35 +1446,45 @@ fn write_window(connection: &rusqlite::Connection, window: Window) -> Result<(),
         .map_err(classify)
 }
 
-/// Si el **maestro** del iCal (el `VEVENT` sin `RECURRENCE-ID`) trae algún
-/// `VALARM`. Cuando lo trae, ninguna ocurrencia de la serie recibe el aviso por
-/// defecto —sus alarmas son las del `VALARM`—, así que la reconciliación salta el
-/// evento entero. Sólo parsea —no expande la recurrencia, que es lo caro—, así que
-/// es barato y robusto frente al plegado y a un `BEGIN:VALARM` que fuera el valor
-/// de una propiedad.
-fn master_has_valarm(raw: &str) -> bool {
-    ical::parse_document(raw)
-        .components
-        .iter()
-        .filter(|c| c.name == "VEVENT")
-        .filter(|c| c.first("RECURRENCE-ID").is_none())
-        .any(|c| c.children.iter().any(|child| child.name == "VALARM"))
+/// Cómo están repartidos los `VALARM` de un recurso, para reconciliar el aviso
+/// por defecto por instancia. Se mira con el **mismo criterio que la expansión**
+/// que pobló `occurrences` ([`crate::ical::recurrence`]'s `from_document`): un
+/// recurso de CalDAV es UN objeto de un solo `UID`, así que se consideran sólo
+/// los `VEVENT` de ese `UID` —el del primero—, y las excepciones se acotan a
+/// `max_overrides`. Si no se filtrara por `UID`, un servidor hostil podría colar
+/// en el recurso un `VEVENT` de otro `UID` con un `RECURRENCE-ID` que choque con
+/// una ocurrencia real y, con su `VALARM`, sacarla de la reconciliación (dejando
+/// un aviso viejo, o sin borrar un default apagado). Sólo parsea; no expande.
+struct ValarmLayout {
+    /// El maestro (el `VEVENT` del recurso sin `RECURRENCE-ID`) trae `VALARM`:
+    /// ninguna ocurrencia recibe el default, se salta el evento entero.
+    master_has_valarm: bool,
+    /// Las identidades (`recurrence_id`, en segundos UTC) de las excepciones con
+    /// `VALARM` propio: en una serie mixta son las ocurrencias que NO reciben el
+    /// default y que la reconciliación excluye del borrado y la reinserción. El
+    /// `recurrence_id` se resuelve igual que en la expansión, así que coincide
+    /// con el guardado en `occurrences`.
+    override_valarm_rids: Vec<i64>,
 }
 
-/// Las identidades (`recurrence_id`, en segundos UTC) de las excepciones
-/// (`RECURRENCE-ID`) que traen su propio `VALARM`. En una serie mixta —maestro
-/// sin alarma, alguna excepción con la suya— son las ocurrencias que NO reciben
-/// el aviso por defecto: la reconciliación las excluye del borrado y la
-/// reinserción para no tocar su `VALARM`, mientras re-deriva el resto del
-/// maestro. El `recurrence_id` se resuelve igual que en la expansión
-/// ([`crate::ical::recurrence`]), así que coincide con el guardado en
-/// `occurrences`. Sólo parsea; no expande.
-fn override_valarm_rids(raw: &str) -> Vec<i64> {
+fn valarm_layout(raw: &str, max_overrides: usize) -> ValarmLayout {
     let document = ical::parse_document(raw);
-    document
+    let events: Vec<&Component> = document
         .components
         .iter()
         .filter(|c| c.name == "VEVENT")
+        .collect();
+    let uid = events.first().and_then(|c| c.value("UID")).unwrap_or("");
+    let master_has_valarm = events
+        .iter()
+        .filter(|c| c.value("UID").unwrap_or("") == uid)
+        .filter(|c| c.first("RECURRENCE-ID").is_none())
+        .any(|c| c.children.iter().any(|child| child.name == "VALARM"));
+    let override_valarm_rids = events
+        .iter()
+        .filter(|c| c.value("UID").unwrap_or("") == uid)
+        .filter(|c| c.first("RECURRENCE-ID").is_some())
+        .take(max_overrides)
         .filter(|c| c.children.iter().any(|child| child.name == "VALARM"))
         .filter_map(|c| {
             let property = c.first("RECURRENCE-ID")?;
@@ -1479,7 +1492,11 @@ fn override_valarm_rids(raw: &str) -> Vec<i64> {
                 .resolve(&document.zones)
                 .map(|(moment, _)| moment.timestamp())
         })
-        .collect()
+        .collect();
+    ValarmLayout {
+        master_has_valarm,
+        override_valarm_rids,
+    }
 }
 
 /// Agrega `AND recurrence_id NOT IN (?, ?, …)` a `sql` y empuja los `rid` a
