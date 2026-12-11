@@ -822,13 +822,16 @@ impl Store {
     /// que su deadline pueda recortar a un prefijo y dejar la cola con el aviso
     /// viejo. Las filas de `occurrences` —y sus pospuestos, que cuelgan de ellas
     /// por la cascada— no se tocan, así que el total de ocurrencias no cambia ni
-    /// puede pasar `max_account_occurrences`. Un evento con `VALARM` propio se
-    /// salta por completo: sus alarmas son las del `VALARM`, no el default.
+    /// puede pasar `max_account_occurrences`. Un evento cuyo **maestro** trae
+    /// `VALARM` se salta por completo: ninguna de sus ocurrencias recibe el
+    /// default, sus alarmas son las del `VALARM`.
     ///
-    /// Límite conocido: `event_has_valarm` mira el evento entero, así que una serie
-    /// donde sólo una excepción (`RECURRENCE-ID`) difiere en tener o no `VALARM`
-    /// queda con el default de esa instancia desfasado hasta el próximo cambio del
-    /// evento en el servidor. Es raro y se auto-corrige; no se re-expande por eso.
+    /// **Series mixtas**: si el maestro no trae `VALARM` pero alguna excepción
+    /// (`RECURRENCE-ID`) sí, sólo esas instancias conservan su `VALARM`; al resto
+    /// del maestro se le re-deriva el default por instancia, excluyendo del borrado
+    /// y la reinserción las identidades de esas excepciones (su `recurrence_id`).
+    /// Se identifican parseando el `raw_ical` —sin re-expandir— con
+    /// [`override_valarm_rids`].
     ///
     /// Devuelve cuántos eventos se recorrieron (0 si la preferencia no cambió, si
     /// todavía no hay nada guardado, o si el resultado pasaría
@@ -843,9 +846,9 @@ impl Store {
     /// día, para no reintentar cada vuelta.
     ///
     /// shortcut: recorre todos los eventos en una transacción bajo el lock del
-    /// almacén, sin lotear. No re-expande: parsea el `raw_ical` sólo para ver si el
-    /// evento trae su propio `VALARM`, y la alarma por defecto la calcula con SQL
-    /// sobre las ocurrencias ya guardadas. Para un calendario enorme convendría
+    /// almacén, sin lotear. No re-expande: parsea el `raw_ical` sólo para ver qué
+    /// `VALARM` trae (maestro y excepciones), y la alarma por defecto la calcula con
+    /// SQL sobre las ocurrencias ya guardadas. Para un calendario enorme convendría
     /// lotear con un cursor; subir si una vuelta se queda sin tiempo acá.
     pub fn reconcile_default_reminders(
         &mut self,
@@ -881,28 +884,39 @@ impl Store {
         let offset = limits.default_reminder;
         let mut count = 0usize;
         for (id, raw_ical) in events {
-            // Un evento con `VALARM` propio no recibe el aviso por defecto: sus
-            // alarmas son las del `VALARM`, no el default, así que no se tocan. En
-            // los demás, todas las alarmas guardadas son el default sintético, y se
-            // recomputan **desde las ocurrencias ya guardadas, sin re-expandir**:
-            // así se cubren todas —una re-expansión recortada por su deadline podría
-            // devolver un prefijo y dejar las de la cola con el valor viejo— y no se
-            // tocan ni las filas de `occurrences` ni sus pospuestos.
-            if event_has_valarm(&raw_ical) {
+            // Un evento cuyo maestro trae `VALARM` no recibe el aviso por defecto en
+            // ninguna ocurrencia: se salta entero, sus alarmas son las del `VALARM`.
+            if master_has_valarm(&raw_ical) {
                 continue;
             }
+            // En una serie mixta —maestro sin `VALARM`, alguna excepción con la
+            // suya— esas instancias conservan su alarma propia y quedan fuera de la
+            // re-derivación; al resto del maestro, todas sus alarmas guardadas son el
+            // default sintético y se recomputan **desde las ocurrencias ya guardadas,
+            // sin re-expandir**: así se cubren todas —una re-expansión recortada por
+            // su deadline podría dejar la cola con el valor viejo— sin tocar las filas
+            // de `occurrences` ni sus pospuestos. `exclude` es vacío en el caso común
+            // (sin excepciones con `VALARM`), donde esto es el borrado + reinserción
+            // de siempre.
+            let exclude = override_valarm_rids(&raw_ical);
+            let mut delete_sql = String::from("DELETE FROM alarms WHERE object_id = ?");
+            let mut delete_params: Vec<i64> = vec![id];
+            append_recurrence_exclusion(&mut delete_sql, &mut delete_params, &exclude);
             transaction
-                .prepare_cached("DELETE FROM alarms WHERE object_id = ?1")
-                .and_then(|mut s| s.execute([id]))
+                .prepare_cached(&delete_sql)
+                .and_then(|mut s| s.execute(rusqlite::params_from_iter(delete_params.iter())))
                 .map_err(classify)?;
             if let Some(off) = offset {
+                let mut insert_sql = String::from(
+                    "INSERT INTO alarms (object_id, recurrence_id, position, fires_at, action)
+                         SELECT object_id, recurrence_id, 0, starts_at - ?, 'DISPLAY'
+                           FROM occurrences WHERE object_id = ? AND all_day = 0",
+                );
+                let mut insert_params: Vec<i64> = vec![off, id];
+                append_recurrence_exclusion(&mut insert_sql, &mut insert_params, &exclude);
                 transaction
-                    .prepare_cached(
-                        "INSERT INTO alarms (object_id, recurrence_id, position, fires_at, action)
-                         SELECT object_id, recurrence_id, 0, starts_at - ?2, 'DISPLAY'
-                           FROM occurrences WHERE object_id = ?1 AND all_day = 0",
-                    )
-                    .and_then(|mut s| s.execute(rusqlite::params![id, off]))
+                    .prepare_cached(&insert_sql)
+                    .and_then(|mut s| s.execute(rusqlite::params_from_iter(insert_params.iter())))
                     .map_err(classify)?;
             }
             count += 1;
@@ -1429,17 +1443,62 @@ fn write_window(connection: &rusqlite::Connection, window: Window) -> Result<(),
         .map_err(classify)
 }
 
-/// Si el iCal de un evento trae algún `VALARM` (en el maestro o en una
-/// excepción). Sólo parsea —no expande la recurrencia, que es lo caro—, así que
+/// Si el **maestro** del iCal (el `VEVENT` sin `RECURRENCE-ID`) trae algún
+/// `VALARM`. Cuando lo trae, ninguna ocurrencia de la serie recibe el aviso por
+/// defecto —sus alarmas son las del `VALARM`—, así que la reconciliación salta el
+/// evento entero. Sólo parsea —no expande la recurrencia, que es lo caro—, así que
 /// es barato y robusto frente al plegado y a un `BEGIN:VALARM` que fuera el valor
-/// de una propiedad. Un evento con `VALARM` propio no recibe el aviso por defecto,
-/// así que la reconciliación lo salta y no le toca las alarmas.
-fn event_has_valarm(raw: &str) -> bool {
+/// de una propiedad.
+fn master_has_valarm(raw: &str) -> bool {
     ical::parse_document(raw)
         .components
         .iter()
         .filter(|c| c.name == "VEVENT")
+        .filter(|c| c.first("RECURRENCE-ID").is_none())
         .any(|c| c.children.iter().any(|child| child.name == "VALARM"))
+}
+
+/// Las identidades (`recurrence_id`, en segundos UTC) de las excepciones
+/// (`RECURRENCE-ID`) que traen su propio `VALARM`. En una serie mixta —maestro
+/// sin alarma, alguna excepción con la suya— son las ocurrencias que NO reciben
+/// el aviso por defecto: la reconciliación las excluye del borrado y la
+/// reinserción para no tocar su `VALARM`, mientras re-deriva el resto del
+/// maestro. El `recurrence_id` se resuelve igual que en la expansión
+/// ([`crate::ical::recurrence`]), así que coincide con el guardado en
+/// `occurrences`. Sólo parsea; no expande.
+fn override_valarm_rids(raw: &str) -> Vec<i64> {
+    let document = ical::parse_document(raw);
+    document
+        .components
+        .iter()
+        .filter(|c| c.name == "VEVENT")
+        .filter(|c| c.children.iter().any(|child| child.name == "VALARM"))
+        .filter_map(|c| {
+            let property = c.first("RECURRENCE-ID")?;
+            DateValue::parse(&property.value, &property.params)?
+                .resolve(&document.zones)
+                .map(|(moment, _)| moment.timestamp())
+        })
+        .collect()
+}
+
+/// Agrega `AND recurrence_id NOT IN (?, ?, …)` a `sql` y empuja los `rid` a
+/// `params`, en orden. Vacío no agrega nada (el caso común: sin excepciones con
+/// `VALARM`). Los placeholders son anónimos, así que `params` tiene que armarse
+/// en el mismo orden en que aparecen en la consulta.
+fn append_recurrence_exclusion(sql: &mut String, params: &mut Vec<i64>, exclude: &[i64]) {
+    if exclude.is_empty() {
+        return;
+    }
+    sql.push_str(" AND recurrence_id NOT IN (");
+    for (i, rid) in exclude.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+        params.push(*rid);
+    }
+    sql.push(')');
 }
 
 /// Cómo se guarda el aviso por defecto ya aplicado: los segundos antes del

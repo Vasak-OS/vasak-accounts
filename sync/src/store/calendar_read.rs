@@ -1100,11 +1100,25 @@ pub fn due_reminders(
             // recordatorios pospuestos cuya hora cayó en la misma franja. Un
             // pospuesto siempre es un cartel (la persona lo pospuso desde uno),
             // así que entra con `action = 'DISPLAY'` sin mirar el tipo original.
+            //
+            // Una alarma con un pospuesto propio (misma identidad `object_id,
+            // recurrence_id, position`) NO dispara por su hora: el pospuesto es la
+            // autoridad de cuándo vuelve a avisar esa instancia, y dispara por la
+            // rama de abajo. Si no, reescribir el aviso sintético de una ocurrencia
+            // pospuesta (p. ej. al cambiar la preferencia) le mueve el `fires_at` y
+            // podría adelantarse al pospuesto —doble cartel—. Es por identidad: no
+            // suprime las otras posiciones de la ocurrencia ni las demás ocurrencias.
             "WITH due_fires AS (
                  SELECT object_id, recurrence_id, position, fires_at, action
                    FROM alarms INDEXED BY alarms_by_time
                   WHERE fires_at > ?1 AND fires_at <= ?2
                     AND action IN ('DISPLAY', 'AUDIO')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM reminder_snoozes s
+                         WHERE s.object_id = alarms.object_id
+                           AND s.recurrence_id = alarms.recurrence_id
+                           AND s.position = alarms.position
+                    )
                  UNION ALL
                  SELECT object_id, recurrence_id, position, fires_at, 'DISPLAY'
                    FROM reminder_snoozes INDEXED BY reminder_snoozes_by_time
@@ -1153,10 +1167,19 @@ pub fn next_reminder_at(connection: &Connection, now: i64) -> Result<Option<i64>
         .query_row(
             // El mínimo sobre las alarmas de verdad y sobre los pospuestos: el
             // próximo disparo es el más cercano de los dos, para no dormir de
-            // largo pasado un pospuesto que vence antes.
+            // largo pasado un pospuesto que vence antes. Una alarma con pospuesto
+            // propio no cuenta por su hora —igual que en `due_reminders`, el
+            // pospuesto manda—, así no se despierta antes de tiempo por un aviso
+            // sintético reescrito que no va a disparar.
             "SELECT min(fires_at) FROM (
                  SELECT min(fires_at) AS fires_at FROM alarms
                   WHERE fires_at > ?1 AND action IN ('DISPLAY', 'AUDIO')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM reminder_snoozes s
+                         WHERE s.object_id = alarms.object_id
+                           AND s.recurrence_id = alarms.recurrence_id
+                           AND s.position = alarms.position
+                    )
                  UNION ALL
                  SELECT min(fires_at) FROM reminder_snoozes WHERE fires_at > ?1
              )",
