@@ -686,19 +686,43 @@ impl<K: KeySource> StoreApi<K> {
     ///
     /// Queda anotado en `stores.json` y sigue después de reiniciar. Se guarda
     /// recortado y tal cual (no se pasa a minúsculas): la comparación insensible
-    /// a mayúsculas la hace la ventana. Mismo trato que los demás comandos de
-    /// control de la cuenta —same-user de la sesión, con el límite por
-    /// llamante—; no toca el llavero ni material de clave.
+    /// a mayúsculas la hace la ventana.
+    ///
+    /// **Pide el permiso `store.email` de quien llama sobre la cuenta**, el mismo
+    /// con que se lee el correo guardado. No es un toggle operativo cualquiera:
+    /// este campo es el **ancla de confianza** contra la que la ventana decide
+    /// mostrar «Remitente autenticado», así que corromperlo (apuntarlo al
+    /// authserv-id de un atacante que forjó una `Authentication-Results`) fabrica
+    /// un falso positivo. Leer el correo —y con él el authserv-id observado— ya
+    /// pide `store.email`; cambiar el ancla que esa lectura consume no puede pedir
+    /// menos. Mismo criterio que las mutaciones de identidad S/MIME, que están
+    /// tras `vasak-permissions` por gobernar la autenticidad de la firma
+    /// (`vasak-accounts#135`). Se pide el permiso **sin encender el área** (no es
+    /// una orden de bajar correo), por eso `authorize` directo y no
+    /// `authorize_email`. El `GetTrustedAuthservId` queda same-user: es sólo
+    /// estado, como `GetSmimeIdentity`.
     ///
     /// Sólo para una cuenta del último `ListAccounts` bueno; con otra contesta
-    /// `InvalidArgs`. Con el límite por llamante.
+    /// `InvalidArgs`. Con el límite por llamante, y sin permiso `AccessDenied`
+    /// sin tocar `stores.json`.
     async fn set_trusted_authserv_id(
         &self,
         #[zbus(header)] header: Header<'_>,
         account_id: String,
         authserv_id: String,
     ) -> zbus::fdo::Result<()> {
+        // El límite por llamante y que la cuenta exista se miran antes del
+        // diálogo (una cuenta inválida o desconocida da `InvalidArgs` acá, no un
+        // diálogo que no tiene sentido abrir).
         self.admit_control(&header, &account_id, ControlAction::Write)
+            .await?;
+        // El permiso `store.email` sobre la cuenta, antes de escribir nada.
+        let account = self
+            .manager
+            .area_account(EMAIL_AREA, &account_id)
+            .await
+            .map_err(to_fdo)?;
+        self.authorize(&header, EMAIL_RESOURCE, &account.display_name)
             .await?;
         self.manager
             .set_trusted_authserv_id(&account_id, &authserv_id)
