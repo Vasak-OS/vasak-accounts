@@ -4787,6 +4787,39 @@ mod tests {
         }
     }
 
+    /// Configurar el `authserv-id` de confianza pide `store.email` de quien
+    /// llama (decide si un `pass` se cree: un proceso sin ese permiso no puede
+    /// cambiarlo). Sin el permiso contesta `AccessDenied` y no cambia nada;
+    /// **leerlo** no pide permiso (es sólo estado, como `GetStatus`).
+    #[tokio::test]
+    async fn sin_store_email_no_se_puede_configurar_el_authserv_id_pero_si_leerlo() {
+        let mut api = Api::new(
+            "api-authserv-neg",
+            vec![account("cuenta", false)],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(
+            &client,
+            "SetTrustedAuthservId",
+            &("cuenta", "mx.google.com"),
+        )
+        .await;
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(api.settings().trusted_authserv_id("cuenta"), None);
+
+        // El getter no está gateado: con el permiso negado igual contesta.
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(api.settings().trusted_authserv_id("cuenta"), None);
+    }
+
     /// Lo que contesta un comando de control que falló es un texto fijo: sin
     /// la ruta de `stores.json` ni nada bajo `$HOME`, que lo leería cualquier
     /// proceso de la sesión.
