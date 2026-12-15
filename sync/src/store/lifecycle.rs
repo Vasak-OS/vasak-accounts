@@ -4214,6 +4214,134 @@ mod tests {
         );
     }
 
+    /// El `authserv-id` de confianza se guarda y se lee igual; sin configurar,
+    /// una cuenta devuelve `None` (fail-safe: nada queda «autenticado»).
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_se_guarda_y_se_lee_igual() {
+        let f = Fixture::new("authserv-roundtrip");
+        f.list(listing(&["cuenta", "otra"])).await;
+        assert_eq!(f.manager.trusted_authserv_id("cuenta").await.unwrap(), None);
+
+        f.manager
+            .set_trusted_authserv_id("cuenta", "mx.google.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            f.manager.trusted_authserv_id("cuenta").await.unwrap(),
+            Some("mx.google.com".to_string())
+        );
+        // Es por cuenta: la otra sigue sin configurar.
+        assert_eq!(f.manager.trusted_authserv_id("otra").await.unwrap(), None);
+    }
+
+    /// Se recorta y se guarda **tal cual**: la comparación insensible a
+    /// mayúsculas es de quien consume, no del guardado.
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_se_recorta_y_no_se_pasa_a_minusculas() {
+        let f = Fixture::new("authserv-trim");
+        f.list(listing(&["cuenta"])).await;
+        f.manager
+            .set_trusted_authserv_id("cuenta", "  MX.Google.com \t")
+            .await
+            .unwrap();
+        assert_eq!(
+            f.manager.trusted_authserv_id("cuenta").await.unwrap(),
+            Some("MX.Google.com".to_string())
+        );
+        assert_eq!(
+            f.settings().trusted_authserv_id("cuenta"),
+            Some("MX.Google.com")
+        );
+    }
+
+    /// Vacío o todo espacios **borra**: vuelve al estado fail-safe, no deja una
+    /// cadena vacía.
+    #[tokio::test]
+    async fn un_authserv_id_vacio_o_de_espacios_borra_el_de_confianza() {
+        let f = Fixture::new("authserv-borrar");
+        f.list(listing(&["cuenta"])).await;
+        for vacio in ["", "   ", "\t\n"] {
+            f.manager
+                .set_trusted_authserv_id("cuenta", "mx.google.com")
+                .await
+                .unwrap();
+            f.manager
+                .set_trusted_authserv_id("cuenta", vacio)
+                .await
+                .unwrap();
+            assert_eq!(
+                f.manager.trusted_authserv_id("cuenta").await.unwrap(),
+                None,
+                "{vacio:?}"
+            );
+            assert_eq!(f.settings().trusted_authserv_id("cuenta"), None);
+        }
+    }
+
+    /// Sigue en `stores.json` después de reiniciar, y configurarlo no pisa lo
+    /// que ya se había decidido de la cuenta (áreas encendidas).
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_sigue_despues_de_reiniciar_y_no_pisa_lo_demas() {
+        let f = Fixture::new("authserv-persiste");
+        f.list(with_contacts(&["cuenta"])).await;
+        f.manager
+            .activate_area(CONTACTS_AREA, "cuenta", Consent::Granted)
+            .await
+            .unwrap();
+        f.manager
+            .set_trusted_authserv_id("cuenta", "mx.google.com")
+            .await
+            .unwrap();
+        assert!(f.settings().is_active("cuenta", CONTACTS_AREA));
+
+        let again = StoreManager::new(f.keys.clone(), Ok(f.locations()));
+        again
+            .accounts_listed(with_contacts(&["cuenta"]), Instant::now())
+            .await;
+        assert_eq!(
+            again.trusted_authserv_id("cuenta").await.unwrap(),
+            Some("mx.google.com".to_string())
+        );
+        assert!(f.settings().is_active("cuenta", CONTACTS_AREA));
+    }
+
+    /// Un `stores.json` escrito antes de que existiera el campo se sigue leyendo
+    /// y la cuenta queda sin authserv-id de confianza.
+    #[tokio::test]
+    async fn un_stores_json_anterior_sin_authserv_id_se_lee_sin_confianza() {
+        let f = Fixture::new("authserv-viejo");
+        f.list(listing(&["cuenta"])).await;
+        let path = f.locations().settings;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"accounts":{"cuenta":{"enabled":true,"active_areas":[]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(f.manager.trusted_authserv_id("cuenta").await.unwrap(), None);
+    }
+
+    /// Una cuenta que no figura en el listado, o un identificador inválido, se
+    /// rechazan igual que el resto de los comandos de la cuenta.
+    #[tokio::test]
+    async fn el_authserv_id_de_una_cuenta_desconocida_o_invalida_se_rechaza() {
+        let f = Fixture::new("authserv-rechazo");
+        f.list(listing(&["cuenta"])).await;
+        assert!(f.manager.trusted_authserv_id("otra").await.is_err());
+        assert!(f
+            .manager
+            .set_trusted_authserv_id("otra", "mx.google.com")
+            .await
+            .is_err());
+        assert!(f.manager.trusted_authserv_id("../x").await.is_err());
+        assert!(f
+            .manager
+            .set_trusted_authserv_id("../x", "mx.google.com")
+            .await
+            .is_err());
+        assert!(f.settings().trusted_authserv_id("otra").is_none());
+    }
+
     /// Una cuenta sin contactos no enciende nada ni es un error, y en el estado
     /// no aparece el área.
     #[tokio::test]

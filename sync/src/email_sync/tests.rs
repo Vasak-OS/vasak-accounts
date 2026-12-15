@@ -487,6 +487,59 @@ fn un_mensaje_de_texto_solo_no_tiene_html_ni_adjuntos() {
     assert!(attachments.is_empty());
 }
 
+/// El authserv-id observado se guarda con el cuerpo, junto a los métodos
+/// (`vasak-mail#101`).
+#[test]
+fn un_mensaje_abierto_guarda_el_authserv_id_de_su_cabecera_de_autenticacion() {
+    let raw = b"Authentication-Results: mx.google.com;\r\n dkim=pass header.d=x.com;\r\n spf=fail\r\nFrom: ana@x.com\r\nContent-Type: text/plain\r\n\r\nHola\r\n";
+    let (body, _) = opened_rows_decrypting(1, raw, false, None, None, &[]);
+    assert_eq!(body.auth_authserv_id.as_deref(), Some("mx.google.com"));
+    assert_eq!(body.auth_dkim, Some(0));
+    assert_eq!(body.auth_spf, Some(1));
+}
+
+/// **Sólo vale la de arriba.** El servidor de la persona antepone su
+/// `Authentication-Results`; una que el remitente metió queda debajo. Preservar
+/// el authserv-id no puede dejar que la de abajo gane: se guarda el de la
+/// primera, y los métodos también son los de la primera.
+#[test]
+fn con_dos_cabeceras_de_autenticacion_se_guarda_el_authserv_id_de_la_de_arriba() {
+    let raw = b"Authentication-Results: mx.google.com; spf=fail; dkim=fail\r\n\
+Authentication-Results: mx.falso.example; spf=pass; dkim=pass; dmarc=pass\r\n\
+From: ana@x.com\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+Hola\r\n";
+    let (body, _) = opened_rows_decrypting(1, raw, false, None, None, &[]);
+    assert_eq!(body.auth_authserv_id.as_deref(), Some("mx.google.com"));
+    // Los métodos no se mezclan con los de la cabecera falsa de abajo.
+    assert_eq!(body.auth_spf, Some(1));
+    assert_eq!(body.auth_dkim, Some(1));
+    assert_eq!(body.auth_dmarc, None);
+}
+
+/// Una cabecera de arriba sin métodos no cede el lugar a la de abajo: no se
+/// salta a la siguiente buscando una con métodos (podría ser la falsa).
+#[test]
+fn si_la_de_arriba_no_tiene_metodos_no_se_usa_el_authserv_id_de_la_de_abajo() {
+    let raw = b"Authentication-Results: mx.google.com; iprev=pass\r\n\
+Authentication-Results: mx.falso.example; spf=pass\r\n\
+From: ana@x.com\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+Hola\r\n";
+    let (body, _) = opened_rows_decrypting(1, raw, false, None, None, &[]);
+    assert_eq!(body.auth_authserv_id, None);
+    assert_eq!(body.auth_spf, None);
+}
+
+#[test]
+fn sin_cabecera_de_autenticacion_no_se_guarda_authserv_id() {
+    let raw = b"From: ana@x.com\r\nContent-Type: text/plain\r\n\r\nHola\r\n";
+    let (body, _) = opened_rows_decrypting(1, raw, false, None, None, &[]);
+    assert_eq!(body.auth_authserv_id, None);
+}
+
 // ---------------------------------------------------------------------------
 // Vueltas enteras: servidor de mentira y base de verdad
 // ---------------------------------------------------------------------------

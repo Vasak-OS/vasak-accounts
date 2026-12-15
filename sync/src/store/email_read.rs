@@ -2331,4 +2331,74 @@ mod tests {
             serde_json::json!({"authserv_id": "s", "dmarc": "fail"})
         );
     }
+
+    /// El authserv-id observado se guarda con el cuerpo, vuelve en
+    /// `MessageFull.authentication` y sale por el bus junto a los métodos, tal
+    /// cual vino (sin pasar a minúsculas).
+    #[test]
+    fn el_authserv_id_observado_vuelve_al_leer_y_sale_por_el_bus_con_los_metodos() {
+        let (_temp, mut store, inbox, _sent) = store_with_inbox_and_sent();
+        store
+            .apply_messages(
+                vec![mail(inbox, 1, "ana@x.com", "yo@x.com", "", "s", 1000)],
+                inbox,
+            )
+            .unwrap();
+        let id: i64 = store
+            .connection
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let (body, _) = crate::email_sync::opened_rows_decrypting(
+            id,
+            b"Authentication-Results: MX.Google.com 1; spf=pass; dkim=fail\r\n\r\nx",
+            false,
+            None,
+            None,
+            &[],
+        );
+        store.upsert_message_body(body).unwrap();
+
+        let message = store.get_message(id).unwrap().expect("el mensaje existe");
+        let auth = message.authentication.as_ref().expect("hay autenticación");
+        assert_eq!(auth.authserv_id.as_deref(), Some("MX.Google.com"));
+
+        let text = super::to_capped_json(&message, super::MAX_MESSAGE_BYTES).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            wire["authentication"],
+            serde_json::json!({"authserv_id": "MX.Google.com", "spf": "pass", "dkim": "fail"})
+        );
+    }
+
+    /// Un cuerpo guardado sin authserv-id (p. ej. cacheado antes de la V21) con
+    /// métodos presentes sigue mostrándolos, y el authserv-id no sale por el bus.
+    #[test]
+    fn un_cuerpo_sin_authserv_id_muestra_los_metodos_y_no_manda_authserv_id() {
+        let (_temp, mut store, inbox, _sent) = store_with_inbox_and_sent();
+        store
+            .apply_messages(
+                vec![mail(inbox, 1, "ana@x.com", "yo@x.com", "", "s", 1000)],
+                inbox,
+            )
+            .unwrap();
+        let id: i64 = store
+            .connection
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let (mut body, _) = crate::email_sync::opened_rows_decrypting(
+            id,
+            b"Authentication-Results: s; spf=pass\r\n\r\nx",
+            false,
+            None,
+            None,
+            &[],
+        );
+        body.auth_authserv_id = None;
+        store.upsert_message_body(body).unwrap();
+
+        let message = store.get_message(id).unwrap().expect("el mensaje existe");
+        let text = super::to_capped_json(&message, super::MAX_MESSAGE_BYTES).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(wire["authentication"], serde_json::json!({"spf": "pass"}));
+    }
 }

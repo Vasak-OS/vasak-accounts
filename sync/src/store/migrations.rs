@@ -2216,6 +2216,7 @@ mod tests {
             .unwrap();
         let all = [
             V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
+            V20,
         ];
         Migrations::new(all[..version].iter().map(|sql| M::up(sql)).collect())
             .to_latest(&mut connection)
@@ -2320,6 +2321,92 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, ("cuerpo de antes".to_string(), None, None, None));
+    }
+
+    /// Si la columna existe en `message_bodies` (las otras columnas se miran en
+    /// `calendar_objects`: ver [`has_column`]).
+    fn has_body_column(connection: &Connection, column: &str) -> bool {
+        connection
+            .prepare("SELECT name FROM pragma_table_info('message_bodies')")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .any(|name| name.unwrap() == column)
+    }
+
+    /// **v20 → v21** (`vasak-mail#101`): `message_bodies` gana `auth_authserv_id`,
+    /// en NULL: un cuerpo cacheado antes se conserva —con sus resultados de la V20
+    /// intactos— y no afirma nada del authserv-id hasta que se vuelva a bajar.
+    #[test]
+    fn de_v20_a_v21_se_conserva_el_cuerpo_y_el_authserv_id_arranca_nulo() {
+        let mut connection = at_version(20);
+        assert_eq!(schema_version(&connection).unwrap(), 20);
+        assert!(!has_body_column(&connection, "auth_authserv_id"));
+        connection
+            .execute(
+                "INSERT INTO mailboxes (name, display_name, role, updated_at)
+                 VALUES ('INBOX', 'Bandeja', 'inbox', 'ayer')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages (mailbox_id, uid, from_addr, to_addrs, cc_addrs, bcc_addrs,
+                                       subject, date_ts, sort_key, size, updated_at)
+                 VALUES (1, 7, 'ana@x.com', 'yo@x.com', '', '', 'Hola', 100, 100, 10, 'ayer')",
+                [],
+            )
+            .unwrap();
+        let message = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO message_bodies (message_id, text_body, truncated, auth_spf, updated_at)
+                 VALUES (?1, 'cuerpo de antes', 0, 0, 'ayer')",
+                [message],
+            )
+            .unwrap();
+
+        apply(&mut connection).unwrap();
+        assert_eq!(schema_version(&connection).unwrap(), 21);
+        assert!(has_body_column(&connection, "auth_authserv_id"));
+
+        let row: (String, Option<i64>, Option<String>) = connection
+            .query_row(
+                "SELECT text_body, auth_spf, auth_authserv_id
+                   FROM message_bodies WHERE message_id = ?1",
+                [message],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("cuerpo de antes".to_string(), Some(0), None));
+
+        // Aplicar de nuevo no rompe ni toca la fila.
+        apply(&mut connection).unwrap();
+        assert_eq!(schema_version(&connection).unwrap(), 21);
+        let again: (String, Option<i64>, Option<String>) = connection
+            .query_row(
+                "SELECT text_body, auth_spf, auth_authserv_id
+                   FROM message_bodies WHERE message_id = ?1",
+                [message],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(again, row);
+    }
+
+    /// Una base nueva y una que viene de la v19 quedan con la misma columna del
+    /// authserv-id, y aplicar dos veces no la duplica ni falla.
+    #[test]
+    fn la_columna_del_authserv_id_nace_igual_en_una_base_nueva_y_en_una_migrada() {
+        let mut fresh = Connection::open_in_memory().unwrap();
+        apply(&mut fresh).unwrap();
+        let mut migrated = at_version(19);
+        apply(&mut migrated).unwrap();
+        apply(&mut migrated).unwrap();
+        for connection in [&fresh, &migrated] {
+            assert_eq!(schema_version(connection).unwrap(), 21);
+            assert!(has_body_column(connection, "auth_authserv_id"));
+        }
     }
 
     fn has_column(connection: &Connection, column: &str) -> bool {

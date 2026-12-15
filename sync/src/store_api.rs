@@ -3906,6 +3906,7 @@ mod tests {
                 "GetEvent",
                 "GetMessage",
                 "GetStatus",
+                "GetTrustedAuthservId",
                 "ListAddressBooks",
                 "ListAttachments",
                 "ListCalendars",
@@ -3926,6 +3927,7 @@ mod tests {
                 "SearchMessages",
                 "SetCalendarColor",
                 "SetStoreEnabled",
+                "SetTrustedAuthservId",
                 "StatusChanged"
             ]
         );
@@ -4698,6 +4700,67 @@ mod tests {
             .is_none());
         // Y mirar el estado no abrió ningún diálogo.
         assert_eq!(api.access.permissions.calls(), 1);
+    }
+
+    /// El `authserv-id` de confianza por el bus: sin configurar contesta cadena
+    /// vacía (fail-safe), se guarda recortado y tal cual, vacío lo borra, y una
+    /// cuenta que no está se rechaza con `InvalidArgs` (`vasak-mail#101`).
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_se_configura_y_se_lee_por_el_bus() {
+        let mut api = Api::new(
+            "api-authserv",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            ""
+        );
+
+        call_unit(
+            &client,
+            "SetTrustedAuthservId",
+            &("cuenta", "  MX.Google.com "),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            "MX.Google.com"
+        );
+        assert_eq!(
+            api.settings().trusted_authserv_id("cuenta"),
+            Some("MX.Google.com")
+        );
+
+        call_unit(&client, "SetTrustedAuthservId", &("cuenta", "   "))
+            .await
+            .unwrap();
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            ""
+        );
+
+        for bad in ["../cuenta", "desconocida"] {
+            assert_eq!(
+                error_name(&call(&client, "GetTrustedAuthservId", &(bad,)).await),
+                INVALID_ARGS
+            );
+            assert_eq!(
+                error_name(
+                    &call_unit(&client, "SetTrustedAuthservId", &(bad, "mx.google.com")).await
+                ),
+                INVALID_ARGS
+            );
+        }
     }
 
     /// Lo que contesta un comando de control que falló es un texto fijo: sin

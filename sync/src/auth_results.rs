@@ -480,4 +480,65 @@ mod tests {
             serde_json::json!({"spf": "softfail", "dmarc": "pass"})
         );
     }
+
+    #[test]
+    fn una_cabecera_real_preserva_el_authserv_id_observado() {
+        let a = parse(GMAIL).expect("hay métodos reconocidos");
+        assert_eq!(a.authserv_id.as_deref(), Some("mx.google.com"));
+    }
+
+    #[test]
+    fn la_version_opcional_y_los_espacios_no_entran_al_authserv_id() {
+        let a = parse("srv 1; dkim=pass").unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some("srv"));
+        let b = parse("  mx.google.com   1  ;\r\n dkim=pass").unwrap();
+        assert_eq!(b.authserv_id.as_deref(), Some("mx.google.com"));
+    }
+
+    #[test]
+    fn el_authserv_id_se_guarda_tal_cual_sin_pasar_a_minusculas() {
+        // La insensibilidad a mayúsculas la aplica quien compara, no el guardado.
+        let a = parse("MX.Google.COM; spf=pass").unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some("MX.Google.COM"));
+    }
+
+    #[test]
+    fn un_comentario_en_el_primer_segmento_no_se_cuela_en_el_authserv_id() {
+        let a = parse("mx.google.com (un comentario); spf=pass").unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some("mx.google.com"));
+    }
+
+    #[test]
+    fn sin_authserv_legible_los_metodos_igual_se_leen_y_el_authserv_queda_en_none() {
+        let a = parse("; spf=pass").unwrap();
+        assert_eq!(a.authserv_id, Option::None);
+        assert_eq!(a.spf, Some(Pass));
+    }
+
+    #[test]
+    fn un_authserv_id_sin_metodos_se_descarta_junto_con_la_cabecera() {
+        assert_eq!(parse("mx.google.com"), Option::None);
+        assert_eq!(parse("mx.google.com; iprev=pass"), Option::None);
+    }
+
+    #[test]
+    fn el_authserv_id_viaja_a_la_ventana_en_snake_case_y_se_omite_si_no_hay() {
+        let con = AuthResults {
+            authserv_id: Some("mx.google.com".into()),
+            spf: Some(Pass),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(con).unwrap(),
+            serde_json::json!({"authserv_id": "mx.google.com", "spf": "pass"})
+        );
+        let sin = AuthResults {
+            spf: Some(Pass),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(sin).unwrap(),
+            serde_json::json!({"spf": "pass"})
+        );
+    }
 }
