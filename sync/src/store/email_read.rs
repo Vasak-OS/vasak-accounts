@@ -579,7 +579,7 @@ impl Store {
                         b.text_body, b.html_body, b.truncated,
                         b.smime_status, b.smime_signer, b.smime_encrypted,
                         b.pgp_status, b.pgp_signer, b.pgp_encrypted,
-                        b.auth_spf, b.auth_dkim, b.auth_dmarc
+                        b.auth_spf, b.auth_dkim, b.auth_dmarc, b.auth_authserv_id
                  FROM messages m
                  JOIN mailboxes mb ON m.mailbox_id = mb.id
                  LEFT JOIN message_bodies b ON m.id = b.message_id
@@ -809,25 +809,35 @@ fn message_full_from_row(row: &Row) -> Result<MessageFull, StoreError> {
             row.get::<_, Option<i64>>(28).map_err(classify)?,
             row.get::<_, Option<i64>>(29).map_err(classify)?,
             row.get::<_, Option<i64>>(30).map_err(classify)?,
+            row.get::<_, Option<String>>(31).map_err(classify)?,
         ),
         attachments: Vec::new(),
         flags: Vec::new(),
     })
 }
 
-/// Arma la autenticación del remitente de las tres columnas: `None` si no había
-/// cabecera de confianza (las tres en NULL). Espeja a [`smime_from_row`]; los
-/// códigos los fija [`crate::auth_results::AuthResult`] (migración V20).
+/// Arma la autenticación del remitente de las columnas guardadas: `None` si no
+/// había ningún método (las tres columnas de método en NULL). Espeja a
+/// [`smime_from_row`]; los códigos los fija [`crate::auth_results::AuthResult`]
+/// (migración V20) y el authserv-id observado va aparte (migración V21).
+///
+/// El `authserv-id` **no** cuenta para decidir si hay autenticación: una fila
+/// con authserv-id pero sin métodos no existe (no se guarda así), y leída de una
+/// base rara se trata como vacía. Por eso el guard mira sólo los métodos; cuando
+/// hay métodos, el authserv-id acompaña para que la ventana lo compare contra el
+/// de confianza.
 fn auth_from_row(
     spf: Option<i64>,
     dkim: Option<i64>,
     dmarc: Option<i64>,
+    authserv_id: Option<String>,
 ) -> Option<crate::auth_results::AuthResults> {
     if spf.is_none() && dkim.is_none() && dmarc.is_none() {
         return None;
     }
     use crate::auth_results::AuthResult;
     Some(crate::auth_results::AuthResults {
+        authserv_id,
         spf: spf.map(AuthResult::from_code),
         dkim: dkim.map(AuthResult::from_code),
         dmarc: dmarc.map(AuthResult::from_code),
@@ -1135,6 +1145,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 })
                 .unwrap();
         }
@@ -1221,6 +1232,7 @@ mod tests {
                 auth_spf: None,
                 auth_dkim: None,
                 auth_dmarc: None,
+                auth_authserv_id: None,
             })
             .unwrap();
         store
@@ -1386,6 +1398,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 })
                 .unwrap();
         };
@@ -1696,6 +1709,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 })
                 .unwrap();
         }
@@ -2084,6 +2098,7 @@ mod tests {
                 auth_spf: None,
                 auth_dkim: None,
                 auth_dmarc: None,
+                auth_authserv_id: None,
             })
             .unwrap();
         let items = store.messages_with("ana@x.com", 10).unwrap();
@@ -2308,9 +2323,82 @@ mod tests {
             &[],
         );
         store.upsert_message_body(body).unwrap();
+        // Los métodos presentes y, ahora, el authserv-id observado (`s`), que
+        // viaja para que la ventana lo compare contra el de confianza
+        // (`vasak-mail#101`).
         assert_eq!(
             wire(&store)["authentication"],
-            serde_json::json!({"dmarc": "fail"})
+            serde_json::json!({"authserv_id": "s", "dmarc": "fail"})
         );
+    }
+
+    /// El authserv-id observado se guarda con el cuerpo, vuelve en
+    /// `MessageFull.authentication` y sale por el bus junto a los métodos, tal
+    /// cual vino (sin pasar a minúsculas).
+    #[test]
+    fn el_authserv_id_observado_vuelve_al_leer_y_sale_por_el_bus_con_los_metodos() {
+        let (_temp, mut store, inbox, _sent) = store_with_inbox_and_sent();
+        store
+            .apply_messages(
+                vec![mail(inbox, 1, "ana@x.com", "yo@x.com", "", "s", 1000)],
+                inbox,
+            )
+            .unwrap();
+        let id: i64 = store
+            .connection
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let (body, _) = crate::email_sync::opened_rows_decrypting(
+            id,
+            b"Authentication-Results: MX.Google.com 1; spf=pass; dkim=fail\r\n\r\nx",
+            false,
+            None,
+            None,
+            &[],
+        );
+        store.upsert_message_body(body).unwrap();
+
+        let message = store.get_message(id).unwrap().expect("el mensaje existe");
+        let auth = message.authentication.as_ref().expect("hay autenticación");
+        assert_eq!(auth.authserv_id.as_deref(), Some("MX.Google.com"));
+
+        let text = super::to_capped_json(&message, super::MAX_MESSAGE_BYTES).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            wire["authentication"],
+            serde_json::json!({"authserv_id": "MX.Google.com", "spf": "pass", "dkim": "fail"})
+        );
+    }
+
+    /// Un cuerpo guardado sin authserv-id (p. ej. cacheado antes de la V21) con
+    /// métodos presentes sigue mostrándolos, y el authserv-id no sale por el bus.
+    #[test]
+    fn un_cuerpo_sin_authserv_id_muestra_los_metodos_y_no_manda_authserv_id() {
+        let (_temp, mut store, inbox, _sent) = store_with_inbox_and_sent();
+        store
+            .apply_messages(
+                vec![mail(inbox, 1, "ana@x.com", "yo@x.com", "", "s", 1000)],
+                inbox,
+            )
+            .unwrap();
+        let id: i64 = store
+            .connection
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let (mut body, _) = crate::email_sync::opened_rows_decrypting(
+            id,
+            b"Authentication-Results: s; spf=pass\r\n\r\nx",
+            false,
+            None,
+            None,
+            &[],
+        );
+        body.auth_authserv_id = None;
+        store.upsert_message_body(body).unwrap();
+
+        let message = store.get_message(id).unwrap().expect("el mensaje existe");
+        let text = super::to_capped_json(&message, super::MAX_MESSAGE_BYTES).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(wire["authentication"], serde_json::json!({"spf": "pass"}));
     }
 }

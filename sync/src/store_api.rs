@@ -660,6 +660,76 @@ impl<K: KeySource> StoreApi<K> {
         result.map_err(to_fdo)
     }
 
+    /// El `authserv-id` de **confianza** de una cuenta: el que estampa su
+    /// servidor de entrada en `Authentication-Results`. Cadena vacía si no está
+    /// configurado.
+    ///
+    /// Es lo que la ventana (vasak-mail) compara, sin distinguir mayúsculas,
+    /// contra el authserv-id **observado** de cada mensaje (que llega con
+    /// `GetMessage`, en `authentication.authserv_id`): sólo si coinciden la
+    /// cabecera la estampó el servidor de la persona y un `pass` se puede creer.
+    /// Vacío es fail-safe: sin con qué comparar, nada es «autenticado»
+    /// (`vasak-mail#101`). Sólo estado, no material sensible: no abre diálogo,
+    /// como `GetSmimeIdentity`. Sólo para una cuenta del último `ListAccounts`
+    /// bueno; con otra contesta `InvalidArgs`.
+    async fn get_trusted_authserv_id(&self, account_id: String) -> zbus::fdo::Result<String> {
+        self.manager
+            .trusted_authserv_id(&account_id)
+            .await
+            .map(|id| id.unwrap_or_default())
+            .map_err(to_fdo)
+    }
+
+    /// Configura el `authserv-id` de confianza de una cuenta. Una cadena vacía
+    /// (o todo espacios) lo **borra**: vuelve al estado fail-safe «no
+    /// verificable», no deja un valor vacío que ninguna cabecera igualaría.
+    ///
+    /// Queda anotado en `stores.json` y sigue después de reiniciar. Se guarda
+    /// recortado y tal cual (no se pasa a minúsculas): la comparación insensible
+    /// a mayúsculas la hace la ventana.
+    ///
+    /// **Pide el permiso `store.email` de quien llama sobre la cuenta**, el mismo
+    /// con que se lee el correo guardado. No es un toggle operativo cualquiera:
+    /// este campo es el **ancla de confianza** contra la que la ventana decide
+    /// mostrar «Remitente autenticado», así que corromperlo (apuntarlo al
+    /// authserv-id de un atacante que forjó una `Authentication-Results`) fabrica
+    /// un falso positivo. Leer el correo —y con él el authserv-id observado— ya
+    /// pide `store.email`; cambiar el ancla que esa lectura consume no puede pedir
+    /// menos. Mismo criterio que las mutaciones de identidad S/MIME, que están
+    /// tras `vasak-permissions` por gobernar la autenticidad de la firma
+    /// (`vasak-accounts#135`). Se pide el permiso **sin encender el área** (no es
+    /// una orden de bajar correo), por eso `authorize` directo y no
+    /// `authorize_email`. El `GetTrustedAuthservId` queda same-user: es sólo
+    /// estado, como `GetSmimeIdentity`.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno; con otra contesta
+    /// `InvalidArgs`. Con el límite por llamante, y sin permiso `AccessDenied`
+    /// sin tocar `stores.json`.
+    async fn set_trusted_authserv_id(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        account_id: String,
+        authserv_id: String,
+    ) -> zbus::fdo::Result<()> {
+        // El límite por llamante y que la cuenta exista se miran antes del
+        // diálogo (una cuenta inválida o desconocida da `InvalidArgs` acá, no un
+        // diálogo que no tiene sentido abrir).
+        self.admit_control(&header, &account_id, ControlAction::Write)
+            .await?;
+        // El permiso `store.email` sobre la cuenta, antes de escribir nada.
+        let account = self
+            .manager
+            .area_account(EMAIL_AREA, &account_id)
+            .await
+            .map_err(to_fdo)?;
+        self.authorize(&header, EMAIL_RESOURCE, &account.display_name)
+            .await?;
+        self.manager
+            .set_trusted_authserv_id(&account_id, &authserv_id)
+            .await
+            .map_err(to_fdo)
+    }
+
     /// Vacía la base de una cuenta: la borra —clave y archivos— y, si está
     /// encendida, la vuelve a crear vacía con una clave nueva.
     ///
@@ -3486,6 +3556,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 })?;
                 Ok(())
             })
@@ -3859,6 +3930,7 @@ mod tests {
                 "GetEvent",
                 "GetMessage",
                 "GetStatus",
+                "GetTrustedAuthservId",
                 "ListAddressBooks",
                 "ListAttachments",
                 "ListCalendars",
@@ -3879,6 +3951,7 @@ mod tests {
                 "SearchMessages",
                 "SetCalendarColor",
                 "SetStoreEnabled",
+                "SetTrustedAuthservId",
                 "StatusChanged"
             ]
         );
@@ -4651,6 +4724,100 @@ mod tests {
             .is_none());
         // Y mirar el estado no abrió ningún diálogo.
         assert_eq!(api.access.permissions.calls(), 1);
+    }
+
+    /// El `authserv-id` de confianza por el bus: sin configurar contesta cadena
+    /// vacía (fail-safe), se guarda recortado y tal cual, vacío lo borra, y una
+    /// cuenta que no está se rechaza con `InvalidArgs` (`vasak-mail#101`).
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_se_configura_y_se_lee_por_el_bus() {
+        let mut api = Api::new(
+            "api-authserv",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            ""
+        );
+
+        call_unit(
+            &client,
+            "SetTrustedAuthservId",
+            &("cuenta", "  MX.Google.com "),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            "MX.Google.com"
+        );
+        assert_eq!(
+            api.settings().trusted_authserv_id("cuenta"),
+            Some("MX.Google.com")
+        );
+
+        call_unit(&client, "SetTrustedAuthservId", &("cuenta", "   "))
+            .await
+            .unwrap();
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            ""
+        );
+
+        for bad in ["../cuenta", "desconocida"] {
+            assert_eq!(
+                error_name(&call(&client, "GetTrustedAuthservId", &(bad,)).await),
+                INVALID_ARGS
+            );
+            assert_eq!(
+                error_name(
+                    &call_unit(&client, "SetTrustedAuthservId", &(bad, "mx.google.com")).await
+                ),
+                INVALID_ARGS
+            );
+        }
+    }
+
+    /// Configurar el `authserv-id` de confianza pide `store.email` de quien
+    /// llama (decide si un `pass` se cree: un proceso sin ese permiso no puede
+    /// cambiarlo). Sin el permiso contesta `AccessDenied` y no cambia nada;
+    /// **leerlo** no pide permiso (es sólo estado, como `GetStatus`).
+    #[tokio::test]
+    async fn sin_store_email_no_se_puede_configurar_el_authserv_id_pero_si_leerlo() {
+        let mut api = Api::new(
+            "api-authserv-neg",
+            vec![account("cuenta", false)],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(
+            &client,
+            "SetTrustedAuthservId",
+            &("cuenta", "mx.google.com"),
+        )
+        .await;
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(api.settings().trusted_authserv_id("cuenta"), None);
+
+        // El getter no está gateado: con el permiso negado igual contesta.
+        assert_eq!(
+            call(&client, "GetTrustedAuthservId", &("cuenta",))
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(api.settings().trusted_authserv_id("cuenta"), None);
     }
 
     /// Lo que contesta un comando de control que falló es un texto fijo: sin
@@ -6754,6 +6921,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 })?;
                 Ok(id)
             })

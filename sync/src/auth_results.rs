@@ -14,21 +14,29 @@
 //! Results` más abajo pudo haberla puesto el remitente y no se mira.
 //!
 //! El riesgo que queda: si el servidor de la persona **no** agrega esta cabecera,
-//! la primera que haya es la que puso el remitente, y podría mentir. No hay forma
-//! de distinguirlo sin saber el `authserv-id` de confianza de la cuenta. Por eso
-//! la ventana enmarca el dato como «lo que informó tu servidor», nunca como una
-//! verdad absoluta, y un `pass` no sube la confianza por nuestra cuenta: lo que
-//! aporta valor es el **aviso** cuando la autenticación falla o falta
-//! (decisión #2: lo que no se puede afirmar se ve «no disponible», nunca una
-//! mentira).
+//! la primera que haya es la que puso el remitente, y podría mentir. Para
+//! distinguir una de otra hace falta el `authserv-id` —quién dice haber hecho la
+//! autenticación— y compararlo contra el `authserv-id` **de confianza** de la
+//! cuenta (el que estampa su servidor de entrada). Por eso ahora el authserv-id
+//! observado **se preserva** (`vasak-mail#101`): este módulo no decide nada con
+//! él —no conoce la configuración de la cuenta—, sólo lo conserva para que aguas
+//! abajo (vasak-mail) lo compare contra el de confianza y recién entonces se
+//! anime a afirmar «autenticado». Mientras tanto la ventana enmarca el dato como
+//! «lo que informó tu servidor», nunca como una verdad absoluta, y un `pass` no
+//! sube la confianza por nuestra cuenta: lo que aporta valor es el **aviso**
+//! cuando la autenticación falla o falta (decisión #2: lo que no se puede afirmar
+//! se ve «no disponible», nunca una mentira).
 //!
 //! ── Qué se guarda ───────────────────────────────────────────────────────────
 //!
 //! Tres resultados —SPF, DKIM, DMARC— como un código chico por columna (migración
-//! V20), espejo de cómo se guardan S/MIME (V10/V11) y PGP (V15). `None` en una
-//! columna quiere decir que ese método no estaba en la cabecera de confianza; las
-//! tres en `None` quieren decir que no había cabecera de confianza que leer, y la
-//! ventana entonces no muestra nada.
+//! V20), espejo de cómo se guardan S/MIME (V10/V11) y PGP (V15), más el
+//! `authserv-id` observado como texto (migración V21). `None` en una columna de
+//! método quiere decir que ese método no estaba en la cabecera; las tres en
+//! `None` quieren decir que no había cabecera con métodos que leer, y la ventana
+//! entonces no muestra nada. El authserv-id se guarda tal cual vino —sin
+//! normalizar más que recortar espacios—: la comparación contra el de confianza
+//! la hace quien consume, sin distinguir mayúsculas.
 
 use serde::Serialize;
 
@@ -120,13 +128,22 @@ impl AuthResult {
 }
 
 /// La autenticación del remitente de un mensaje, como la ve la ventana. `None`
-/// en un campo: ese método no estaba en la cabecera de confianza.
+/// en un campo de método: ese método no estaba en la cabecera.
 ///
 /// Que exista este valor (y no `None` entero) ya quiere decir que había una
-/// cabecera `Authentication-Results` de confianza con al menos un método
-/// reconocido.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+/// cabecera `Authentication-Results` con al menos un método reconocido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct AuthResults {
+    /// El `authserv-id` que trae la cabecera: quién dice haber autenticado el
+    /// correo (p. ej. `mx.google.com`). Se preserva **sin juzgarlo acá** para
+    /// que aguas abajo se compare, sin distinguir mayúsculas, contra el
+    /// authserv-id de confianza de la cuenta: sólo si coincide la cabecera la
+    /// estampó el servidor de la persona y un `pass` se puede creer; si no, la
+    /// pudo poner quien mandó el correo (`vasak-mail#101`). `None` si la
+    /// cabecera no traía un authserv-id legible → no es comparable → aguas abajo
+    /// queda «no verificable», nunca «autenticado».
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authserv_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spf: Option<AuthResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,7 +153,9 @@ pub struct AuthResults {
 }
 
 impl AuthResults {
-    /// Si no hay ningún método: no hay nada que mostrar.
+    /// Si no hay ningún método: no hay nada que mostrar. El `authserv-id` solo,
+    /// sin método, no cuenta: no hay nada que gatear, así que una cabecera así se
+    /// trata como vacía (y el authserv-id se descarta con ella).
     pub fn is_empty(&self) -> bool {
         self.spf.is_none() && self.dkim.is_none() && self.dmarc.is_none()
     }
@@ -151,12 +170,20 @@ impl AuthResults {
 pub fn parse(value: &str) -> Option<AuthResults> {
     let sin_comentarios = strip_comments(value);
 
-    let mut results = AuthResults::default();
-
     // La cabecera es `authserv-id ; metodo=resultado props ; metodo=resultado …`.
     // El primer segmento es el `authserv-id` (y una versión opcional): no es un
-    // método, se saltea. Cada segmento siguiente es un método con sus propiedades.
-    for segmento in sin_comentarios.split(';').skip(1) {
+    // método. Se **preserva** (no se descarta) para comparar aguas abajo contra
+    // el authserv-id de confianza de la cuenta. Cada segmento siguiente es un
+    // método con sus propiedades.
+    let mut segmentos = sin_comentarios.split(';');
+    let authserv_id = segmentos.next().and_then(parse_authserv_id);
+
+    let mut results = AuthResults {
+        authserv_id,
+        ..AuthResults::default()
+    };
+
+    for segmento in segmentos {
         let Some((metodo, resultado)) = parse_method(segmento) else {
             continue;
         };
@@ -194,6 +221,39 @@ fn parse_method(segmento: &str) -> Option<(&str, AuthResult)> {
     // El resultado es la primera palabra; lo que sigue son propiedades.
     let resultado = resto.split_whitespace().next()?;
     Some((metodo, AuthResult::parse(resultado)))
+}
+
+/// El tope de largo de un `authserv-id` que se conserva. Un authserv-id legítimo
+/// es la identidad del servidor de entrada —un hostname—, así que no pasa del
+/// máximo de un nombre DNS (255). Un valor más largo no es un authserv-id real:
+/// es una cabecera armada para hacer daño. Se topea porque el valor se guarda y
+/// se serializa a JSON en la respuesta de `GetMessage`, que tiene su propio tope
+/// de bytes; un authserv-id de cientos de KiB (p. ej. miles de comillas) haría
+/// que esa respuesta se pase del tope y el mensaje **no se pueda abrir**. El
+/// cuerpo se recorta antes de serializar, pero el authserv-id no, así que se
+/// acota acá, en el origen.
+const MAX_AUTHSERV_ID_BYTES: usize = 255;
+
+/// Saca el `authserv-id` del primer segmento de la cabecera (RFC 8601 §2.2:
+/// `authserv-id [ CFWS authres-version ]`). Es la **primera palabra** —un
+/// dot-atom como `mx.google.com`—; la versión opcional que puede seguirla (un
+/// número) y cualquier espacio se descartan. Se devuelve tal cual (recortado),
+/// sin pasar a minúsculas ni tocarlo de otra forma: la comparación contra el
+/// authserv-id de confianza la hace quien consume, sin distinguir mayúsculas, y
+/// normalizar acá sólo escondería diferencias que esa comparación debe ver.
+///
+/// `None` si el segmento está vacío o es todo espacios: una cabecera sin
+/// authserv-id legible no es comparable, y aguas abajo eso es «no verificable».
+/// También `None` si pasa de [`MAX_AUTHSERV_ID_BYTES`]: un authserv-id absurdo
+/// se **descarta entero**, no se trunca —un prefijo truncado podría parecerse a
+/// un id de confianza sin serlo—, y el mensaje sigue abriéndose con el cuerpo y
+/// los métodos, sólo que sin authserv-id (fail-safe: «no verificable»).
+fn parse_authserv_id(primer_segmento: &str) -> Option<String> {
+    primer_segmento
+        .split_whitespace()
+        .next()
+        .filter(|id| id.len() <= MAX_AUTHSERV_ID_BYTES)
+        .map(str::to_string)
 }
 
 /// Reemplaza por un espacio los comentarios `(...)` de la cabecera, que pueden
@@ -428,11 +488,108 @@ mod tests {
             spf: Some(Softfail),
             dkim: Option::None,
             dmarc: Some(Pass),
+            ..Default::default()
         };
         let json = serde_json::to_value(a).unwrap();
         assert_eq!(
             json,
             serde_json::json!({"spf": "softfail", "dmarc": "pass"})
+        );
+    }
+
+    #[test]
+    fn una_cabecera_real_preserva_el_authserv_id_observado() {
+        let a = parse(GMAIL).expect("hay métodos reconocidos");
+        assert_eq!(a.authserv_id.as_deref(), Some("mx.google.com"));
+    }
+
+    #[test]
+    fn la_version_opcional_y_los_espacios_no_entran_al_authserv_id() {
+        let a = parse("srv 1; dkim=pass").unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some("srv"));
+        let b = parse("  mx.google.com   1  ;\r\n dkim=pass").unwrap();
+        assert_eq!(b.authserv_id.as_deref(), Some("mx.google.com"));
+    }
+
+    #[test]
+    fn el_authserv_id_se_guarda_tal_cual_sin_pasar_a_minusculas() {
+        // La insensibilidad a mayúsculas la aplica quien compara, no el guardado.
+        let a = parse("MX.Google.COM; spf=pass").unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some("MX.Google.COM"));
+    }
+
+    #[test]
+    fn un_comentario_en_el_primer_segmento_no_se_cuela_en_el_authserv_id() {
+        let a = parse("mx.google.com (un comentario); spf=pass").unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some("mx.google.com"));
+    }
+
+    #[test]
+    fn sin_authserv_legible_los_metodos_igual_se_leen_y_el_authserv_queda_en_none() {
+        let a = parse("; spf=pass").unwrap();
+        assert_eq!(a.authserv_id, Option::None);
+        assert_eq!(a.spf, Some(Pass));
+    }
+
+    #[test]
+    fn un_authserv_id_sin_metodos_se_descarta_junto_con_la_cabecera() {
+        assert_eq!(parse("mx.google.com"), Option::None);
+        assert_eq!(parse("mx.google.com; iprev=pass"), Option::None);
+    }
+
+    #[test]
+    fn el_authserv_id_viaja_a_la_ventana_en_snake_case_y_se_omite_si_no_hay() {
+        let con = AuthResults {
+            authserv_id: Some("mx.google.com".into()),
+            spf: Some(Pass),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(con).unwrap(),
+            serde_json::json!({"authserv_id": "mx.google.com", "spf": "pass"})
+        );
+        let sin = AuthResults {
+            spf: Some(Pass),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(sin).unwrap(),
+            serde_json::json!({"spf": "pass"})
+        );
+    }
+
+    #[test]
+    fn un_authserv_id_de_mas_de_255_bytes_se_descarta_y_los_metodos_se_leen_igual() {
+        let largo = "a".repeat(300);
+        let a = parse(&format!("{largo}; spf=pass")).expect("hay métodos");
+        assert_eq!(a.authserv_id, Option::None);
+        assert_eq!(a.spf, Some(Pass));
+    }
+
+    #[test]
+    fn un_authserv_id_enorme_no_se_trunca_se_descarta_entero() {
+        // Cientos de KiB de comillas: no puede llegar a la respuesta del bus.
+        let enorme = "\"".repeat(400 * 1024);
+        let a = parse(&format!("{enorme}; dkim=fail")).expect("hay métodos");
+        assert_eq!(a.authserv_id, Option::None);
+        assert_eq!(a.dkim, Some(Fail));
+    }
+
+    #[test]
+    fn el_tope_del_authserv_id_es_de_255_bytes_inclusive() {
+        let justo = "a".repeat(255);
+        let a = parse(&format!("{justo}; spf=pass")).unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some(justo.as_str()));
+        let pasado = "a".repeat(256);
+        let b = parse(&format!("{pasado}; spf=pass")).unwrap();
+        assert_eq!(b.authserv_id, Option::None);
+        // Un dot-atom normal sigue conservándose.
+        assert_eq!(
+            parse("mx.google.com; spf=pass")
+                .unwrap()
+                .authserv_id
+                .as_deref(),
+            Some("mx.google.com")
         );
     }
 }

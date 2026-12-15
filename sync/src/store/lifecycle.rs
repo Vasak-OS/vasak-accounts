@@ -441,6 +441,22 @@ pub struct AccountSettings {
     /// posterior no puede volver ilegible el archivo al volver a esta.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub active_areas: BTreeSet<String>,
+    /// El `authserv-id` que esta cuenta considera **de confianza**: el que
+    /// estampa su servidor de entrada en `Authentication-Results` (p. ej.
+    /// `mx.google.com`). Es lo que distingue una cabecera auténtica de una que
+    /// pudo poner quien mandó el correo: la ventana compara el authserv-id
+    /// observado de cada mensaje, sin distinguir mayúsculas, contra éste, y sólo
+    /// si coinciden se anima a decir «autenticado» (`vasak-mail#101`).
+    ///
+    /// **`None` es fail-safe**: sin configurar, no hay con qué comparar, así que
+    /// aguas abajo todo queda «no verificable», nunca «autenticado». Se guarda
+    /// recortado y tal cual (no se pasa a minúsculas): la comparación insensible
+    /// a mayúsculas la hace quien consume, y normalizar acá escondería
+    /// diferencias que esa comparación debe ver. `default`/`skip` para que un
+    /// archivo escrito antes de que esto existiera siga siendo legible y una
+    /// cuenta sin configurar no ocupe lugar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_authserv_id: Option<String>,
 }
 
 impl Default for AccountSettings {
@@ -448,6 +464,7 @@ impl Default for AccountSettings {
         Self {
             enabled: true,
             active_areas: BTreeSet::new(),
+            trusted_authserv_id: None,
         }
     }
 }
@@ -470,6 +487,15 @@ impl StoreSettings {
         self.accounts
             .get(account_id)
             .is_some_and(|settings| settings.active_areas.contains(area))
+    }
+
+    /// El `authserv-id` de confianza configurado para esta cuenta, o `None` si
+    /// no se configuró (una cuenta que no figura no tiene ninguno). `None` es
+    /// fail-safe: sin él, aguas abajo nada es «autenticado».
+    pub fn trusted_authserv_id(&self, account_id: &str) -> Option<&str> {
+        self.accounts
+            .get(account_id)
+            .and_then(|settings| settings.trusted_authserv_id.as_deref())
     }
 
     /// Lee el archivo. Que no exista es lo normal: todo encendido.
@@ -1107,6 +1133,61 @@ impl<K: KeySource> StoreManager<K> {
             .insert(area.to_string());
         settings.save(&locations.settings)?;
         Ok(true)
+    }
+
+    /// El `authserv-id` de confianza de una cuenta (el que estampa su servidor
+    /// de entrada), o `None` si no está configurado. Es lo que la ventana compara
+    /// contra el authserv-id observado de cada mensaje para animarse a decir
+    /// «autenticado» (`vasak-mail#101`); `None` es fail-safe.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn trusted_authserv_id(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        paths::validate_account_id(account_id)?;
+        let inner = self.inner.lock().await;
+        Self::require_listed(&inner, account_id)?;
+        let locations = self.locations()?;
+        let settings = StoreSettings::load(&locations.settings)?;
+        Ok(settings.trusted_authserv_id(account_id).map(str::to_string))
+    }
+
+    /// Configura el `authserv-id` de confianza de una cuenta. Queda anotado en
+    /// `stores.json`, así que sigue después de reiniciar. Un valor vacío (o todo
+    /// espacios) lo **borra**: vuelve al estado fail-safe «no verificable», no
+    /// deja una cadena vacía que ninguna cabecera igualaría.
+    ///
+    /// Se guarda recortado y tal cual, sin pasar a minúsculas: la comparación la
+    /// hace quien consume, sin distinguir mayúsculas, y normalizar acá escondería
+    /// diferencias que esa comparación debe ver. Lo demás que se decidió para la
+    /// cuenta se conserva.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn set_trusted_authserv_id(
+        &self,
+        account_id: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        paths::validate_account_id(account_id)?;
+        let inner = self.inner.lock().await;
+        Self::require_listed(&inner, account_id)?;
+        let locations = self.locations()?;
+
+        let trimmed = value.trim();
+        let mut settings = StoreSettings::load(&locations.settings)?;
+        settings
+            .accounts
+            .entry(account_id.to_string())
+            .or_default()
+            .trusted_authserv_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        settings.save(&locations.settings)
     }
 
     /// Una cuenta del último listado bueno, para los comandos que la nombran.
@@ -4131,6 +4212,134 @@ mod tests {
                 .unwrap(),
             "encendida, sigue encendida sin volver a preguntar"
         );
+    }
+
+    /// El `authserv-id` de confianza se guarda y se lee igual; sin configurar,
+    /// una cuenta devuelve `None` (fail-safe: nada queda «autenticado»).
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_se_guarda_y_se_lee_igual() {
+        let f = Fixture::new("authserv-roundtrip");
+        f.list(listing(&["cuenta", "otra"])).await;
+        assert_eq!(f.manager.trusted_authserv_id("cuenta").await.unwrap(), None);
+
+        f.manager
+            .set_trusted_authserv_id("cuenta", "mx.google.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            f.manager.trusted_authserv_id("cuenta").await.unwrap(),
+            Some("mx.google.com".to_string())
+        );
+        // Es por cuenta: la otra sigue sin configurar.
+        assert_eq!(f.manager.trusted_authserv_id("otra").await.unwrap(), None);
+    }
+
+    /// Se recorta y se guarda **tal cual**: la comparación insensible a
+    /// mayúsculas es de quien consume, no del guardado.
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_se_recorta_y_no_se_pasa_a_minusculas() {
+        let f = Fixture::new("authserv-trim");
+        f.list(listing(&["cuenta"])).await;
+        f.manager
+            .set_trusted_authserv_id("cuenta", "  MX.Google.com \t")
+            .await
+            .unwrap();
+        assert_eq!(
+            f.manager.trusted_authserv_id("cuenta").await.unwrap(),
+            Some("MX.Google.com".to_string())
+        );
+        assert_eq!(
+            f.settings().trusted_authserv_id("cuenta"),
+            Some("MX.Google.com")
+        );
+    }
+
+    /// Vacío o todo espacios **borra**: vuelve al estado fail-safe, no deja una
+    /// cadena vacía.
+    #[tokio::test]
+    async fn un_authserv_id_vacio_o_de_espacios_borra_el_de_confianza() {
+        let f = Fixture::new("authserv-borrar");
+        f.list(listing(&["cuenta"])).await;
+        for vacio in ["", "   ", "\t\n"] {
+            f.manager
+                .set_trusted_authserv_id("cuenta", "mx.google.com")
+                .await
+                .unwrap();
+            f.manager
+                .set_trusted_authserv_id("cuenta", vacio)
+                .await
+                .unwrap();
+            assert_eq!(
+                f.manager.trusted_authserv_id("cuenta").await.unwrap(),
+                None,
+                "{vacio:?}"
+            );
+            assert_eq!(f.settings().trusted_authserv_id("cuenta"), None);
+        }
+    }
+
+    /// Sigue en `stores.json` después de reiniciar, y configurarlo no pisa lo
+    /// que ya se había decidido de la cuenta (áreas encendidas).
+    #[tokio::test]
+    async fn el_authserv_id_de_confianza_sigue_despues_de_reiniciar_y_no_pisa_lo_demas() {
+        let f = Fixture::new("authserv-persiste");
+        f.list(with_contacts(&["cuenta"])).await;
+        f.manager
+            .activate_area(CONTACTS_AREA, "cuenta", Consent::Granted)
+            .await
+            .unwrap();
+        f.manager
+            .set_trusted_authserv_id("cuenta", "mx.google.com")
+            .await
+            .unwrap();
+        assert!(f.settings().is_active("cuenta", CONTACTS_AREA));
+
+        let again = StoreManager::new(f.keys.clone(), Ok(f.locations()));
+        again
+            .accounts_listed(with_contacts(&["cuenta"]), Instant::now())
+            .await;
+        assert_eq!(
+            again.trusted_authserv_id("cuenta").await.unwrap(),
+            Some("mx.google.com".to_string())
+        );
+        assert!(f.settings().is_active("cuenta", CONTACTS_AREA));
+    }
+
+    /// Un `stores.json` escrito antes de que existiera el campo se sigue leyendo
+    /// y la cuenta queda sin authserv-id de confianza.
+    #[tokio::test]
+    async fn un_stores_json_anterior_sin_authserv_id_se_lee_sin_confianza() {
+        let f = Fixture::new("authserv-viejo");
+        f.list(listing(&["cuenta"])).await;
+        let path = f.locations().settings;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"accounts":{"cuenta":{"enabled":true,"active_areas":[]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(f.manager.trusted_authserv_id("cuenta").await.unwrap(), None);
+    }
+
+    /// Una cuenta que no figura en el listado, o un identificador inválido, se
+    /// rechazan igual que el resto de los comandos de la cuenta.
+    #[tokio::test]
+    async fn el_authserv_id_de_una_cuenta_desconocida_o_invalida_se_rechaza() {
+        let f = Fixture::new("authserv-rechazo");
+        f.list(listing(&["cuenta"])).await;
+        assert!(f.manager.trusted_authserv_id("otra").await.is_err());
+        assert!(f
+            .manager
+            .set_trusted_authserv_id("otra", "mx.google.com")
+            .await
+            .is_err());
+        assert!(f.manager.trusted_authserv_id("../x").await.is_err());
+        assert!(f
+            .manager
+            .set_trusted_authserv_id("../x", "mx.google.com")
+            .await
+            .is_err());
+        assert!(f.settings().trusted_authserv_id("otra").is_none());
     }
 
     /// Una cuenta sin contactos no enciende nada ni es un error, y en el estado
