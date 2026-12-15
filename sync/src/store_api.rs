@@ -660,6 +660,52 @@ impl<K: KeySource> StoreApi<K> {
         result.map_err(to_fdo)
     }
 
+    /// El `authserv-id` de **confianza** de una cuenta: el que estampa su
+    /// servidor de entrada en `Authentication-Results`. Cadena vacía si no está
+    /// configurado.
+    ///
+    /// Es lo que la ventana (vasak-mail) compara, sin distinguir mayúsculas,
+    /// contra el authserv-id **observado** de cada mensaje (que llega con
+    /// `GetMessage`, en `authentication.authserv_id`): sólo si coinciden la
+    /// cabecera la estampó el servidor de la persona y un `pass` se puede creer.
+    /// Vacío es fail-safe: sin con qué comparar, nada es «autenticado»
+    /// (`vasak-mail#101`). Sólo estado, no material sensible: no abre diálogo,
+    /// como `GetSmimeIdentity`. Sólo para una cuenta del último `ListAccounts`
+    /// bueno; con otra contesta `InvalidArgs`.
+    async fn get_trusted_authserv_id(&self, account_id: String) -> zbus::fdo::Result<String> {
+        self.manager
+            .trusted_authserv_id(&account_id)
+            .await
+            .map(|id| id.unwrap_or_default())
+            .map_err(to_fdo)
+    }
+
+    /// Configura el `authserv-id` de confianza de una cuenta. Una cadena vacía
+    /// (o todo espacios) lo **borra**: vuelve al estado fail-safe «no
+    /// verificable», no deja un valor vacío que ninguna cabecera igualaría.
+    ///
+    /// Queda anotado en `stores.json` y sigue después de reiniciar. Se guarda
+    /// recortado y tal cual (no se pasa a minúsculas): la comparación insensible
+    /// a mayúsculas la hace la ventana. Mismo trato que los demás comandos de
+    /// control de la cuenta —same-user de la sesión, con el límite por
+    /// llamante—; no toca el llavero ni material de clave.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno; con otra contesta
+    /// `InvalidArgs`. Con el límite por llamante.
+    async fn set_trusted_authserv_id(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        account_id: String,
+        authserv_id: String,
+    ) -> zbus::fdo::Result<()> {
+        self.admit_control(&header, &account_id, ControlAction::Write)
+            .await?;
+        self.manager
+            .set_trusted_authserv_id(&account_id, &authserv_id)
+            .await
+            .map_err(to_fdo)
+    }
+
     /// Vacía la base de una cuenta: la borra —clave y archivos— y, si está
     /// encendida, la vuelve a crear vacía con una clave nueva.
     ///
@@ -3486,6 +3532,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 })?;
                 Ok(())
             })
@@ -6754,6 +6801,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 })?;
                 Ok(id)
             })

@@ -557,7 +557,7 @@ pub fn opened_rows_decrypting(
     //    `Authentication-Results` de **arriba de todo**, la que agrega el
     //    servidor; cualquier otra más abajo pudo ponerla quien mandó el correo.
     //    Ver `auth_results`.
-    let (auth_spf, auth_dkim, auth_dmarc) =
+    let (auth_spf, auth_dkim, auth_dmarc, auth_authserv_id) =
         crate::message::split_headers(&crate::message::as_latin1(raw))
             .0
             .get("Authentication-Results")
@@ -567,9 +567,13 @@ pub fn opened_rows_decrypting(
                     a.spf.map(|r| r.code()),
                     a.dkim.map(|r| r.code()),
                     a.dmarc.map(|r| r.code()),
+                    // El authserv-id observado: quién dice haber autenticado. Se
+                    // guarda para compararlo aguas abajo contra el de confianza
+                    // de la cuenta (`vasak-mail#101`).
+                    a.authserv_id,
                 )
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, None, None));
 
     (
         MessageBodyRow {
@@ -586,6 +590,7 @@ pub fn opened_rows_decrypting(
             auth_spf,
             auth_dkim,
             auth_dmarc,
+            auth_authserv_id,
         },
         attachments,
     )

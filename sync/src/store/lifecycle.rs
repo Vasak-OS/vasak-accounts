@@ -441,6 +441,22 @@ pub struct AccountSettings {
     /// posterior no puede volver ilegible el archivo al volver a esta.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub active_areas: BTreeSet<String>,
+    /// El `authserv-id` que esta cuenta considera **de confianza**: el que
+    /// estampa su servidor de entrada en `Authentication-Results` (p. ej.
+    /// `mx.google.com`). Es lo que distingue una cabecera auténtica de una que
+    /// pudo poner quien mandó el correo: la ventana compara el authserv-id
+    /// observado de cada mensaje, sin distinguir mayúsculas, contra éste, y sólo
+    /// si coinciden se anima a decir «autenticado» (`vasak-mail#101`).
+    ///
+    /// **`None` es fail-safe**: sin configurar, no hay con qué comparar, así que
+    /// aguas abajo todo queda «no verificable», nunca «autenticado». Se guarda
+    /// recortado y tal cual (no se pasa a minúsculas): la comparación insensible
+    /// a mayúsculas la hace quien consume, y normalizar acá escondería
+    /// diferencias que esa comparación debe ver. `default`/`skip` para que un
+    /// archivo escrito antes de que esto existiera siga siendo legible y una
+    /// cuenta sin configurar no ocupe lugar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_authserv_id: Option<String>,
 }
 
 impl Default for AccountSettings {
@@ -448,6 +464,7 @@ impl Default for AccountSettings {
         Self {
             enabled: true,
             active_areas: BTreeSet::new(),
+            trusted_authserv_id: None,
         }
     }
 }
@@ -470,6 +487,15 @@ impl StoreSettings {
         self.accounts
             .get(account_id)
             .is_some_and(|settings| settings.active_areas.contains(area))
+    }
+
+    /// El `authserv-id` de confianza configurado para esta cuenta, o `None` si
+    /// no se configuró (una cuenta que no figura no tiene ninguno). `None` es
+    /// fail-safe: sin él, aguas abajo nada es «autenticado».
+    pub fn trusted_authserv_id(&self, account_id: &str) -> Option<&str> {
+        self.accounts
+            .get(account_id)
+            .and_then(|settings| settings.trusted_authserv_id.as_deref())
     }
 
     /// Lee el archivo. Que no exista es lo normal: todo encendido.
@@ -1107,6 +1133,61 @@ impl<K: KeySource> StoreManager<K> {
             .insert(area.to_string());
         settings.save(&locations.settings)?;
         Ok(true)
+    }
+
+    /// El `authserv-id` de confianza de una cuenta (el que estampa su servidor
+    /// de entrada), o `None` si no está configurado. Es lo que la ventana compara
+    /// contra el authserv-id observado de cada mensaje para animarse a decir
+    /// «autenticado» (`vasak-mail#101`); `None` es fail-safe.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn trusted_authserv_id(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        paths::validate_account_id(account_id)?;
+        let inner = self.inner.lock().await;
+        Self::require_listed(&inner, account_id)?;
+        let locations = self.locations()?;
+        let settings = StoreSettings::load(&locations.settings)?;
+        Ok(settings.trusted_authserv_id(account_id).map(str::to_string))
+    }
+
+    /// Configura el `authserv-id` de confianza de una cuenta. Queda anotado en
+    /// `stores.json`, así que sigue después de reiniciar. Un valor vacío (o todo
+    /// espacios) lo **borra**: vuelve al estado fail-safe «no verificable», no
+    /// deja una cadena vacía que ninguna cabecera igualaría.
+    ///
+    /// Se guarda recortado y tal cual, sin pasar a minúsculas: la comparación la
+    /// hace quien consume, sin distinguir mayúsculas, y normalizar acá escondería
+    /// diferencias que esa comparación debe ver. Lo demás que se decidió para la
+    /// cuenta se conserva.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn set_trusted_authserv_id(
+        &self,
+        account_id: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        paths::validate_account_id(account_id)?;
+        let inner = self.inner.lock().await;
+        Self::require_listed(&inner, account_id)?;
+        let locations = self.locations()?;
+
+        let trimmed = value.trim();
+        let mut settings = StoreSettings::load(&locations.settings)?;
+        settings
+            .accounts
+            .entry(account_id.to_string())
+            .or_default()
+            .trusted_authserv_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        settings.save(&locations.settings)
     }
 
     /// Una cuenta del último listado bueno, para los comandos que la nombran.

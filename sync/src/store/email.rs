@@ -135,6 +135,13 @@ pub struct MessageBodyRow {
     pub auth_spf: Option<i64>,
     pub auth_dkim: Option<i64>,
     pub auth_dmarc: Option<i64>,
+    /// El `authserv-id` que trae la cabecera `Authentication-Results`: quién dice
+    /// haber autenticado el correo (p. ej. `mx.google.com`). Se guarda tal cual
+    /// (recortado) para que la ventana lo compare, sin distinguir mayúsculas,
+    /// contra el authserv-id de confianza de la cuenta y recién ahí crea un
+    /// `pass`. `None` si no había cabecera con métodos o no traía authserv-id
+    /// legible. Ver migración V21.
+    pub auth_authserv_id: Option<String>,
 }
 
 /// Un adjunto de un mensaje.
@@ -215,8 +222,8 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
             "INSERT INTO message_bodies
                  (message_id, text_body, html_body, truncated, smime_status, smime_signer,
                   smime_encrypted, pgp_status, pgp_signer, pgp_encrypted,
-                  auth_spf, auth_dkim, auth_dmarc, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                  auth_spf, auth_dkim, auth_dmarc, auth_authserv_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT (message_id) DO UPDATE SET
                      text_body = excluded.text_body,
                      html_body = excluded.html_body,
@@ -230,6 +237,7 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
                      auth_spf = excluded.auth_spf,
                      auth_dkim = excluded.auth_dkim,
                      auth_dmarc = excluded.auth_dmarc,
+                     auth_authserv_id = excluded.auth_authserv_id,
                      updated_at = excluded.updated_at",
             rusqlite::params![
                 body.message_id,
@@ -245,6 +253,7 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
                 body.auth_spf,
                 body.auth_dkim,
                 body.auth_dmarc,
+                body.auth_authserv_id,
                 now(),
             ],
         )
@@ -1085,6 +1094,7 @@ mod tests {
                 auth_spf: None,
                 auth_dkim: None,
                 auth_dmarc: None,
+                auth_authserv_id: None,
             })
             .unwrap();
 
@@ -1229,6 +1239,7 @@ mod tests {
                 auth_spf: None,
                 auth_dkim: None,
                 auth_dmarc: None,
+                auth_authserv_id: None,
             })
             .unwrap();
 
@@ -1453,6 +1464,7 @@ mod tests {
                 auth_spf: None,
                 auth_dkim: None,
                 auth_dmarc: None,
+                auth_authserv_id: None,
             })
             .unwrap();
 
@@ -1628,6 +1640,7 @@ mod tests {
                 auth_spf: None,
                 auth_dkim: None,
                 auth_dmarc: None,
+                auth_authserv_id: None,
             })
             .unwrap();
 
@@ -1665,6 +1678,7 @@ mod tests {
                     auth_spf: None,
                     auth_dkim: None,
                     auth_dmarc: None,
+                    auth_authserv_id: None,
                 },
                 vec![MessageAttachmentRow {
                     message_id: id,
