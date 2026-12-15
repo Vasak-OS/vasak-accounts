@@ -540,6 +540,21 @@ fn sin_cabecera_de_autenticacion_no_se_guarda_authserv_id() {
     assert_eq!(body.auth_authserv_id, None);
 }
 
+/// Un authserv-id gigante no se guarda (no se puede serializar sin pasar el tope
+/// de `GetMessage`), pero el mensaje se abre igual con cuerpo y métodos.
+#[test]
+fn un_authserv_id_gigante_se_guarda_sin_authserv_id_pero_con_los_metodos() {
+    let gigante = "a".repeat(100 * 1024);
+    let raw = format!(
+        "Authentication-Results: {gigante}; spf=pass; dkim=fail\r\nFrom: ana@x.com\r\nContent-Type: text/plain\r\n\r\nHola\r\n"
+    );
+    let (body, _) = opened_rows_decrypting(1, raw.as_bytes(), false, None, None, &[]);
+    assert_eq!(body.auth_authserv_id, None);
+    assert_eq!(body.auth_spf, Some(0));
+    assert_eq!(body.auth_dkim, Some(1));
+    assert!(body.text_body.as_deref().unwrap().contains("Hola"));
+}
+
 // ---------------------------------------------------------------------------
 // Vueltas enteras: servidor de mentira y base de verdad
 // ---------------------------------------------------------------------------

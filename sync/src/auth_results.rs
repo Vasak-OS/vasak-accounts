@@ -223,6 +223,17 @@ fn parse_method(segmento: &str) -> Option<(&str, AuthResult)> {
     Some((metodo, AuthResult::parse(resultado)))
 }
 
+/// El tope de largo de un `authserv-id` que se conserva. Un authserv-id legítimo
+/// es la identidad del servidor de entrada —un hostname—, así que no pasa del
+/// máximo de un nombre DNS (255). Un valor más largo no es un authserv-id real:
+/// es una cabecera armada para hacer daño. Se topea porque el valor se guarda y
+/// se serializa a JSON en la respuesta de `GetMessage`, que tiene su propio tope
+/// de bytes; un authserv-id de cientos de KiB (p. ej. miles de comillas) haría
+/// que esa respuesta se pase del tope y el mensaje **no se pueda abrir**. El
+/// cuerpo se recorta antes de serializar, pero el authserv-id no, así que se
+/// acota acá, en el origen.
+const MAX_AUTHSERV_ID_BYTES: usize = 255;
+
 /// Saca el `authserv-id` del primer segmento de la cabecera (RFC 8601 §2.2:
 /// `authserv-id [ CFWS authres-version ]`). Es la **primera palabra** —un
 /// dot-atom como `mx.google.com`—; la versión opcional que puede seguirla (un
@@ -233,10 +244,15 @@ fn parse_method(segmento: &str) -> Option<(&str, AuthResult)> {
 ///
 /// `None` si el segmento está vacío o es todo espacios: una cabecera sin
 /// authserv-id legible no es comparable, y aguas abajo eso es «no verificable».
+/// También `None` si pasa de [`MAX_AUTHSERV_ID_BYTES`]: un authserv-id absurdo
+/// se **descarta entero**, no se trunca —un prefijo truncado podría parecerse a
+/// un id de confianza sin serlo—, y el mensaje sigue abriéndose con el cuerpo y
+/// los métodos, sólo que sin authserv-id (fail-safe: «no verificable»).
 fn parse_authserv_id(primer_segmento: &str) -> Option<String> {
     primer_segmento
         .split_whitespace()
         .next()
+        .filter(|id| id.len() <= MAX_AUTHSERV_ID_BYTES)
         .map(str::to_string)
 }
 
@@ -539,6 +555,41 @@ mod tests {
         assert_eq!(
             serde_json::to_value(sin).unwrap(),
             serde_json::json!({"spf": "pass"})
+        );
+    }
+
+    #[test]
+    fn un_authserv_id_de_mas_de_255_bytes_se_descarta_y_los_metodos_se_leen_igual() {
+        let largo = "a".repeat(300);
+        let a = parse(&format!("{largo}; spf=pass")).expect("hay métodos");
+        assert_eq!(a.authserv_id, Option::None);
+        assert_eq!(a.spf, Some(Pass));
+    }
+
+    #[test]
+    fn un_authserv_id_enorme_no_se_trunca_se_descarta_entero() {
+        // Cientos de KiB de comillas: no puede llegar a la respuesta del bus.
+        let enorme = "\"".repeat(400 * 1024);
+        let a = parse(&format!("{enorme}; dkim=fail")).expect("hay métodos");
+        assert_eq!(a.authserv_id, Option::None);
+        assert_eq!(a.dkim, Some(Fail));
+    }
+
+    #[test]
+    fn el_tope_del_authserv_id_es_de_255_bytes_inclusive() {
+        let justo = "a".repeat(255);
+        let a = parse(&format!("{justo}; spf=pass")).unwrap();
+        assert_eq!(a.authserv_id.as_deref(), Some(justo.as_str()));
+        let pasado = "a".repeat(256);
+        let b = parse(&format!("{pasado}; spf=pass")).unwrap();
+        assert_eq!(b.authserv_id, Option::None);
+        // Un dot-atom normal sigue conservándose.
+        assert_eq!(
+            parse("mx.google.com; spf=pass")
+                .unwrap()
+                .authserv_id
+                .as_deref(),
+            Some("mx.google.com")
         );
     }
 }
