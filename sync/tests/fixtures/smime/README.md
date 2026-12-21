@@ -66,3 +66,53 @@ pruebas (cambiando el CEK cifrado, el relleno CBC o recortando el DER).
   `pkcs7-mime` firmado por `prueba@vasak.test`; el `From` sólo está en el sobre.
 - `enc-rsa-manipulado.eml` — el DER del sobre alterado: no parsea.
 - `otro-cert.pem` — certificado RSA de juguete; **la clave privada se descartó**.
+
+## Confianza X.509 (`trust/`, vasak-mail#100)
+
+Una PKI de juguete y una hoja por cada defecto que la validación de confianza no
+tiene que perdonar. **Todo sale de `trust/generar.sh`** (`openssl` >= 3.4): se
+regenera con `./generar.sh` y deja sólo lo público (`ca*.der`) y los `.p12`
+(contraseña `vasak-test`; la hoja primero y después los certs que viajan en el
+mensaje). Descartable, sin valor fuera de las pruebas. Vigencia buena: del
+2026-01-01 al 2046-01-01 (las pruebas fijan «ahora» en 2026-12-21).
+
+Cada hoja negativa sale de la **misma** raíz e intermedio que la buena y cambia UN
+defecto: la prueba de la cadena buena es el control de todas.
+
+**Anclas (`ca*.der`, el DER de un certificado):**
+`ca.der` raíz RSA buena · `ca-intermedio.der` el intermedio (pathlen 0) ·
+`ca-ec.der` raíz ECDSA P-256 · `ca-profundo-5.der` quinto de 12 intermedios ·
+`ca-vencida.der` raíz vencida en 2021 · `ca-no-ca.der` `CA:FALSE` ·
+`ca-name-constraints.der` `nameConstraints` crítica · `ca-rsa-1024.der` clave débil ·
+`ca-atacante.der` / `ca-atacante-autofirmada.der` los certs del atacante (para el
+control «sólo cierra si alguien lo ancla a mano»).
+
+**Positivos:** `hoja-cadena` (raíz → intermedio → hoja, SAN `confiable@vasak.test`,
+EKU emailProtection) · `hoja-directa` (sin intermedio) · `hoja-ec`,
+`hoja-ec-bajo-raiz-rsa`, `hoja-rsa-bajo-raiz-ec` (ECDSA y algoritmos cruzados) ·
+`hoja-firma-sha384`, `hoja-firma-sha512` · `hoja-ku-no-repudio`,
+`hoja-eku-cualquiera` · `hoja-intermedio-eku-correo`.
+
+**Negativos de la hoja:** `hoja-vencida`, `hoja-futura` · `hoja-eku-servidor`,
+`hoja-sin-eku`, `hoja-solo-identificadores` · `hoja-ku-sin-firma` ·
+`hoja-sin-san` (correo sólo en el `emailAddress` del subject, F-06),
+`hoja-san-dns` (SAN sin rfc822), `hoja-san-multiple` (DNS + dos correos) ·
+`hoja-extension-critica` (OID crítico desconocido) · `hoja-rsa-1024` ·
+`hoja-firma-sha1`.
+
+**Negativos de la cadena:** `hoja-intermedio-sha1`, `hoja-intermedio-no-ca`,
+`hoja-intermedio-sin-bc`, `hoja-intermedio-sin-keycertsign`,
+`hoja-intermedio-eku-servidor`, `hoja-intermedio-vencido`,
+`hoja-intermedio-name-constraints`, `hoja-pathlen-excedido`,
+`hoja-cadena-profunda` (12 intermedios, pasa el tope) · `hoja-raiz-vencida`,
+`hoja-ancla-no-ca`, `hoja-raiz-name-constraints`, `hoja-raiz-rsa-1024` (hojas
+directas bajo cada ancla defectuosa).
+
+**El atacante:** `hoja-autofirmada-atacante` (autofirmado, `SAN ceo@victima.test`,
+EKU de correo, keyUsage y `cA`: cumple todo menos el anclaje) ·
+`hoja-emisor-usurpado` (mismo nombre de emisor que la raíz buena, otra clave) ·
+`hoja-ca-del-atacante` (su CA viaja embebida en el mensaje).
+
+**Sobre:** `cifrado-firmado-cadena.eml` — sign-then-encrypt: firmado por
+`hoja-cadena` y cifrado a `cert.pem` (nuestro `rsa-pbes2.p12`); el `From`
+`confiable@vasak.test` sólo está en el sobre.

@@ -417,6 +417,25 @@ pub fn opened_rows_decrypting(
     pgp: Option<&PgpMaterial>,
     pgp_candidates: &[pgp::composed::SignedPublicKey],
 ) -> (MessageBodyRow, Vec<MessageAttachmentRow>) {
+    // Sin anclas de confianza S/MIME: nunca «válido» (fail-safe). Es el camino de las
+    // pruebas que no ejercitan la confianza X.509.
+    opened_rows_decrypting_trusted(message_id, raw, truncated, smime, pgp, pgp_candidates, &[])
+}
+
+/// Como [`opened_rows_decrypting`], pero con las **anclas de confianza S/MIME** de la
+/// cuenta: si la cadena del firmante cierra hasta un ancla, la firma se marca «válida»
+/// (`valid=true`). Sin anclas (`&[]`) es idéntico a [`opened_rows_decrypting`]: nunca
+/// «válido» (decisión #2).
+#[allow(clippy::too_many_arguments)]
+pub fn opened_rows_decrypting_trusted(
+    message_id: i64,
+    raw: &[u8],
+    truncated: bool,
+    smime: Option<&SmimeMaterial>,
+    pgp: Option<&PgpMaterial>,
+    pgp_candidates: &[pgp::composed::SignedPublicKey],
+    smime_anchors: &[crate::smime_sign::TrustAnchor],
+) -> (MessageBodyRow, Vec<MessageAttachmentRow>) {
     // 1) Descifrado. Se intenta S/MIME y PGP; en la práctica un mensaje usa uno u
     //    otro. El estado de cifrado de cada esquema distingue abierto (1) de «no se
     //    pudo abrir» (2); `None` es «no venía cifrado con ese esquema».
@@ -459,9 +478,13 @@ pub fn opened_rows_decrypting(
     let decrypted = smime_decrypted.as_ref().or(pgp_decrypted.as_ref());
     let inner: &[u8] = decrypted.map(|c| c.as_slice()).unwrap_or(raw);
 
-    // 2) S/MIME opaque firmado: el contenido real va dentro del PKCS#7; se muestra
-    //    su eContent. (El `multipart/signed` ya trae el contenido como parte normal.)
-    let unwrapped = crate::smime_sign::opaque_signed_content(inner);
+    // 2) S/MIME firmado: el cuerpo que se muestra es **sólo** la entidad que la firma
+    //    cubre, nunca otros bytes del mensaje. Opaque: el `eContent` dentro del PKCS#7.
+    //    Detached `multipart/signed`: la primera parte (la firmada), no el mensaje
+    //    entero, para que la parte de la firma —aunque venga etiquetada `text/plain`—
+    //    no pueda aparecer como cuerpo junto a un veredicto «válido».
+    let unwrapped = crate::smime_sign::opaque_signed_content(inner)
+        .or_else(|| crate::smime_sign::detached_signed_content(inner));
     let display: &[u8] = unwrapped.as_deref().unwrap_or(inner);
     // Un sobre cifrado que no se pudo abrir (`*_encrypted == Some(2)`, sin contenido
     // descifrado) no deja cuerpo: en S/MIME y PGP/MIME el sobre no es una parte de
@@ -490,11 +513,14 @@ pub fn opened_rows_decrypting(
     // propio mensaje.
     let verification = if decrypted.is_some() {
         let from = crate::smime_sign::message_from(raw);
-        crate::smime_sign::verify_message_with_from(inner, &from)
+        crate::smime_sign::verify_message_with_from_trusted(inner, &from, smime_anchors)
     } else {
-        crate::smime_sign::verify_message(inner)
+        crate::smime_sign::verify_message_trusted(inner, smime_anchors)
     };
     let (smime_status, smime_signer) = match verification {
+        // Confianza X.509 cerrada hasta un ancla configurada: «válido» (estado 1, que
+        // `email_read.rs` traduce a `SmimeStatus.valid = true`).
+        crate::smime_sign::Verification::SignedTrusted(signer) => (Some(1), Some(signer)),
         crate::smime_sign::Verification::SignedUntrusted(signer) => (Some(0), Some(signer)),
         crate::smime_sign::Verification::Unverified(reason) => {
             tracing::debug!(reason, "firma S/MIME no verificada");
@@ -1141,6 +1167,16 @@ where
     if pending.is_empty() {
         return Ok(());
     }
+    // Las anclas de confianza S/MIME de la cuenta, una vez por lote: con ellas la
+    // verificación puede marcar «válido» cuando la cadena del firmante cierra. Vacío
+    // por omisión (fail-safe) → nunca «válido». Un fallo de lectura deja la lista
+    // vacía (honesto), no frena la bajada del correo.
+    let smime_anchors = crate::smime_sign::TrustAnchor::from_ders(
+        &manager
+            .smime_trust_anchors(account_id)
+            .await
+            .unwrap_or_default(),
+    );
     let mut opened = Vec::with_capacity(pending.len());
     for (message_id, uid) in pending {
         let Ok(uid) = u32::try_from(uid) else {
@@ -1153,13 +1189,14 @@ where
                 // Autocrypt). Perezoso: sólo toca el almacén si el mensaje tiene algo
                 // PGP.
                 let candidates = pgp_peer_candidates(manager, account_id, &raw).await;
-                opened.push(opened_rows_decrypting(
+                opened.push(opened_rows_decrypting_trusted(
                     message_id,
                     &raw,
                     truncated,
                     smime,
                     pgp,
                     &candidates,
+                    &smime_anchors,
                 ))
             }
             // Uno que el servidor no da —se borró recién— no frena a los demás.

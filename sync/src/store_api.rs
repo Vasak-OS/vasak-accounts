@@ -730,6 +730,103 @@ impl<K: KeySource> StoreApi<K> {
             .map_err(to_fdo)
     }
 
+    /// Agrega un certificado ancla de confianza S/MIME a una cuenta: una raíz (o
+    /// intermedia anclada) contra la que la ventana valida la cadena X.509 de una
+    /// firma (`vasak-mail#100`). `certificate` es el DER del certificado.
+    /// Devuelve `true` si se agregó y `false` si ya estaba (misma huella). Un DER
+    /// que no es un certificado válido da `InvalidArgs`.
+    ///
+    /// **Pide el permiso `store.email` de quien llama sobre la cuenta**, el mismo
+    /// con que se lee el correo y el mismo gating que `SetTrustedAuthservId`. No
+    /// es un toggle operativo: el almacén de anclas es lo que decide si una firma
+    /// es «válida», así que corromperlo (anclar el certificado de un atacante)
+    /// fabrica un falso positivo. Leer el correo ya pide `store.email`; cambiar
+    /// las anclas que esa validación consume no puede pedir menos. Se pide el
+    /// permiso **sin encender el área** (no es una orden de bajar correo), por eso
+    /// `authorize` directo y no `authorize_email`.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno; con otra contesta
+    /// `InvalidArgs`. Con el límite por llamante, y sin permiso `AccessDenied`
+    /// sin tocar nada.
+    async fn add_smime_trust_anchor(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        account_id: String,
+        certificate: Vec<u8>,
+    ) -> zbus::fdo::Result<bool> {
+        self.admit_control(&header, &account_id, ControlAction::Write)
+            .await?;
+        let account = self
+            .manager
+            .area_account(EMAIL_AREA, &account_id)
+            .await
+            .map_err(to_fdo)?;
+        self.authorize(&header, EMAIL_RESOURCE, &account.display_name)
+            .await?;
+        self.manager
+            .add_smime_trust_anchor(&account_id, &certificate)
+            .await
+            // Un DER que no es un certificado es un argumento inválido del llamante,
+            // no un fallo interno del almacén: `InvalidArgs`, como promete el doc y
+            // como el resto de los argumentos mal formados (ver `invalid`). El único
+            // `InvalidArgument` que este camino produce es el del certificado ilegible.
+            .map_err(|e| match e {
+                StoreError::InvalidArgument(detail) => zbus::fdo::Error::InvalidArgs(detail),
+                other => to_fdo(other),
+            })
+    }
+
+    /// Borra la ancla de confianza S/MIME de una huella en una cuenta. `true` si
+    /// borró una, `false` si no había ninguna con esa huella. Mismo gating que
+    /// `AddSmimeTrustAnchor`: quitar un ancla cambia qué firmas se creen válidas,
+    /// así que pide el mismo permiso que agregarla.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno; con otra contesta
+    /// `InvalidArgs`. Con el límite por llamante, y sin permiso `AccessDenied`
+    /// sin tocar nada.
+    async fn remove_smime_trust_anchor(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        account_id: String,
+        fingerprint: String,
+    ) -> zbus::fdo::Result<bool> {
+        self.admit_control(&header, &account_id, ControlAction::Write)
+            .await?;
+        let account = self
+            .manager
+            .area_account(EMAIL_AREA, &account_id)
+            .await
+            .map_err(to_fdo)?;
+        self.authorize(&header, EMAIL_RESOURCE, &account.display_name)
+            .await?;
+        self.manager
+            .remove_smime_trust_anchor(&account_id, &fingerprint)
+            .await
+            .map_err(to_fdo)
+    }
+
+    /// Las anclas de confianza S/MIME de una cuenta, para mostrar: una tupla
+    /// `(huella, Subject, vencimiento)` por ancla, en orden de inserción.
+    /// **Vacío por defecto** (fail-safe). Sólo estado público, no material
+    /// sensible: no abre diálogo, same-user como `GetTrustedAuthservId`. Sólo
+    /// para una cuenta del último `ListAccounts` bueno; con otra contesta
+    /// `InvalidArgs`.
+    async fn list_smime_trust_anchors(
+        &self,
+        account_id: String,
+    ) -> zbus::fdo::Result<Vec<(String, String, String)>> {
+        self.manager
+            .list_smime_trust_anchors(&account_id)
+            .await
+            .map(|anchors| {
+                anchors
+                    .into_iter()
+                    .map(|a| (a.fingerprint, a.subject, a.not_after))
+                    .collect()
+            })
+            .map_err(to_fdo)
+    }
+
     /// Vacía la base de una cuenta: la borra —clave y archivos— y, si está
     /// encendida, la vuelve a crear vacía con una clave nueva.
     ///
@@ -3920,6 +4017,7 @@ mod tests {
         assert_eq!(
             members,
             vec![
+                "AddSmimeTrustAnchor",
                 "Changed",
                 "ClearStore",
                 "DeleteContact",
@@ -3940,11 +4038,13 @@ mod tests {
                 "ListMailboxes",
                 "ListMessages",
                 "ListOccurrences",
+                "ListSmimeTrustAnchors",
                 "ListTasks",
                 "MessagesWith",
                 "PutContact",
                 "PutEvent",
                 "PutTask",
+                "RemoveSmimeTrustAnchor",
                 "RequestSync",
                 "ResolveConflict",
                 "SearchContacts",
@@ -4818,6 +4918,145 @@ mod tests {
             ""
         );
         assert_eq!(api.settings().trusted_authserv_id("cuenta"), None);
+    }
+
+    async fn anchors_on_bus(client: &zbus::Connection) -> Vec<(String, String, String)> {
+        client
+            .call_method(
+                None::<&str>,
+                PATH,
+                Some(IFACE),
+                "ListSmimeTrustAnchors",
+                &("cuenta",),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap()
+    }
+
+    async fn bool_call<B>(client: &zbus::Connection, method: &str, body: &B) -> zbus::Result<bool>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        client
+            .call_method(None::<&str>, PATH, Some(IFACE), method, body)
+            .await?
+            .body()
+            .deserialize::<bool>()
+    }
+
+    /// Las anclas S/MIME por el bus: vacías por omisión, `AddSmimeTrustAnchor`
+    /// devuelve `true` la primera vez y `false` con la misma huella,
+    /// `ListSmimeTrustAnchors` trae `(huella, Subject, vencimiento)` y
+    /// `RemoveSmimeTrustAnchor` la saca.
+    #[tokio::test]
+    async fn las_anclas_smime_se_agregan_listan_y_quitan_por_el_bus() {
+        const CA: &[u8] = include_bytes!("../tests/fixtures/smime/trust/ca.der");
+        let mut api = Api::new("api-anclas", vec![account("cuenta", false)], Answer::Allow).await;
+        let (client, _service) = api.client(":1.7").await;
+        assert!(anchors_on_bus(&client).await.is_empty());
+
+        let cert = CA.to_vec();
+        assert!(
+            bool_call(&client, "AddSmimeTrustAnchor", &("cuenta", cert.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !bool_call(&client, "AddSmimeTrustAnchor", &("cuenta", cert))
+                .await
+                .unwrap(),
+            "la misma huella no se duplica"
+        );
+        let listed = anchors_on_bus(&client).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, "CN=VasakOS Test SMIME Root");
+        assert_eq!(listed[0].2, "2046-01-01T00:00:00+00:00");
+
+        assert!(!bool_call(
+            &client,
+            "RemoveSmimeTrustAnchor",
+            &("cuenta", "otra-huella")
+        )
+        .await
+        .unwrap());
+        assert!(bool_call(
+            &client,
+            "RemoveSmimeTrustAnchor",
+            &("cuenta", listed[0].0.clone())
+        )
+        .await
+        .unwrap());
+        assert!(anchors_on_bus(&client).await.is_empty());
+    }
+
+    /// Cambiar las anclas decide qué firmas se creen válidas (anclar el cert de un
+    /// atacante fabrica un falso positivo): igual que `SetTrustedAuthservId`, pide
+    /// `store.email` de quien llama. Sin permiso, `AccessDenied` y **nada cambia**;
+    /// **listarlas** no pide permiso (estado público).
+    #[tokio::test]
+    async fn sin_store_email_no_se_pueden_cambiar_las_anclas_smime_pero_si_listarlas() {
+        const CA: &[u8] = include_bytes!("../tests/fixtures/smime/trust/ca.der");
+        let mut api = Api::new(
+            "api-anclas-neg",
+            vec![account("cuenta", false)],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let added = bool_call(&client, "AddSmimeTrustAnchor", &("cuenta", CA.to_vec())).await;
+        assert_eq!(error_name(&added), ACCESS_DENIED);
+        let removed = bool_call(&client, "RemoveSmimeTrustAnchor", &("cuenta", "x")).await;
+        assert_eq!(error_name(&removed), ACCESS_DENIED);
+        // Listar no está gateado, y no quedó nada guardado.
+        assert!(anchors_on_bus(&client).await.is_empty());
+    }
+
+    /// Una cuenta con barra o que no está: `InvalidArgs`. Un DER que no es un
+    /// certificado: error. Y nada se guarda.
+    #[tokio::test]
+    async fn las_anclas_smime_por_el_bus_rechazan_argumentos_invalidos() {
+        const CA: &[u8] = include_bytes!("../tests/fixtures/smime/trust/ca.der");
+        let mut api = Api::new(
+            "api-anclas-inv",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        for bad in ["../cuenta", "desconocida"] {
+            assert_eq!(
+                error_name(&bool_call(&client, "AddSmimeTrustAnchor", &(bad, CA.to_vec())).await),
+                INVALID_ARGS
+            );
+            assert_eq!(
+                error_name(&bool_call(&client, "RemoveSmimeTrustAnchor", &(bad, "x")).await),
+                INVALID_ARGS
+            );
+            let listed = client
+                .call_method(
+                    None::<&str>,
+                    PATH,
+                    Some(IFACE),
+                    "ListSmimeTrustAnchors",
+                    &(bad,),
+                )
+                .await;
+            assert_eq!(error_name(&listed), INVALID_ARGS);
+        }
+        // Un DER que no es un certificado es `InvalidArgs` y no guarda nada.
+        let garbage = bool_call(
+            &client,
+            "AddSmimeTrustAnchor",
+            &("cuenta", b"basura".to_vec()),
+        )
+        .await;
+        assert_eq!(error_name(&garbage), INVALID_ARGS, "dio {garbage:?}");
+        assert!(anchors_on_bus(&client).await.is_empty());
     }
 
     /// Lo que contesta un comando de control que falló es un texto fijo: sin

@@ -1359,3 +1359,257 @@ Content-Type: application/pgp-keys\r\nContent-Transfer-Encoding: {cte}\r\n\r\n{c
         assert_eq!((body.pgp_status, body.pgp_signer), (Some(1), None));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Confianza X.509 de S/MIME (vasak-mail#100): de las anclas de la cuenta al
+// estado «válido» que lee la ventana
+// ---------------------------------------------------------------------------
+
+mod confianza_smime {
+    use super::*;
+    use crate::smime_sign::test_support::{draft, sign};
+    use crate::smime_sign::SmimeStatus;
+
+    const CA: &[u8] = include_bytes!("../../tests/fixtures/smime/trust/ca.der");
+    const GOOD: &[u8] = include_bytes!("../../tests/fixtures/smime/trust/hoja-cadena.p12");
+    const ATTACKER: &[u8] =
+        include_bytes!("../../tests/fixtures/smime/trust/hoja-autofirmada-atacante.p12");
+    const SIGNED_ENCRYPTED: &[u8] =
+        include_bytes!("../../tests/fixtures/smime/trust/cifrado-firmado-cadena.eml");
+
+    /// Baja con una vuelta real (servidor de mentira) un único mensaje cuyo
+    /// cuerpo crudo es `raw`, y devuelve el `smime` que lee `GetMessage`.
+    async fn smime_after_round(fixture: &Fixture, raw: String) -> Option<SmimeStatus> {
+        let raw: &'static str = leak(raw);
+        let (report, _) = fixture
+            .round(vec![
+                list(),
+                examine(1, 7, 2, 100),
+                flags_window("1:1", &[(1, 1, "")]),
+                headers_of("1", &[(1, "", "Firmado", MONDAY)]),
+                (
+                    "UID FETCH 1 (BODY.PEEK[]",
+                    vec![
+                        leak(format!("* 1 FETCH (UID 1 BODY[]<0> {{{}}}", raw.len() + 2)),
+                        raw,
+                        ")",
+                        "{tag} OK FETCH completado",
+                    ],
+                ),
+            ])
+            .await;
+        assert_eq!(report.bodies, 1, "{report:?}");
+        fixture
+            .manager
+            .with_store(ACCOUNT, |store| {
+                let id: i64 = store
+                    .connection()
+                    .query_row("SELECT id FROM messages WHERE uid = 1", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                Ok(store.get_message(id).unwrap().unwrap().smime)
+            })
+            .await
+            .unwrap()
+    }
+
+    fn signed(p12: &[u8], from: &str) -> String {
+        sign(p12, &draft(from, "Hola.")).message
+    }
+
+    /// El positivo, de punta a punta: con la raíz anclada en la cuenta, un correo
+    /// firmado con la cadena buena se baja y queda `valid = true`. Antes del fix
+    /// `valid` era SIEMPRE `false`: no existían ni las anclas ni el estado.
+    #[tokio::test]
+    async fn con_la_raiz_anclada_un_correo_de_la_cadena_buena_se_baja_como_valido() {
+        let fixture = Fixture::new("smime-valido").await;
+        fixture
+            .manager
+            .add_smime_trust_anchor(ACCOUNT, CA)
+            .await
+            .unwrap();
+        let status = smime_after_round(&fixture, signed(GOOD, "confiable@vasak.test")).await;
+        assert_eq!(
+            status,
+            Some(SmimeStatus {
+                valid: true,
+                signer: Some("confiable@vasak.test".into()),
+                encryption: None,
+            })
+        );
+    }
+
+    /// Sin anclas —el caso por omisión— la misma firma perfecta queda «firmada,
+    /// no verificada»: `valid = false`, con el firmante.
+    #[tokio::test]
+    async fn sin_anclas_el_mismo_correo_se_baja_firmado_no_verificado() {
+        let fixture = Fixture::new("smime-sin-anclas").await;
+        let status = smime_after_round(&fixture, signed(GOOD, "confiable@vasak.test")).await;
+        assert_eq!(
+            status,
+            Some(SmimeStatus {
+                valid: false,
+                signer: Some("confiable@vasak.test".into()),
+                encryption: None,
+            })
+        );
+    }
+
+    /// El ataque de la issue, de punta a punta: con anclas configuradas pero sin
+    /// la del atacante, su correo (autofirmado, SAN del jefe, `From` que coincide)
+    /// NUNCA se baja como válido.
+    #[tokio::test]
+    async fn el_correo_del_ceo_falso_nunca_se_baja_como_valido() {
+        let fixture = Fixture::new("smime-ataque").await;
+        fixture
+            .manager
+            .add_smime_trust_anchor(ACCOUNT, CA)
+            .await
+            .unwrap();
+        let status = smime_after_round(&fixture, signed(ATTACKER, "ceo@victima.test")).await;
+        assert_eq!(
+            status,
+            Some(SmimeStatus {
+                valid: false,
+                signer: Some("ceo@victima.test".into()),
+                encryption: None,
+            })
+        );
+    }
+
+    /// Un ancla quitada deja de valer en el siguiente correo que se baja.
+    #[tokio::test]
+    async fn quitar_el_ancla_vuelve_a_dejar_el_correo_sin_verificar() {
+        let fixture = Fixture::new("smime-quitar").await;
+        fixture
+            .manager
+            .add_smime_trust_anchor(ACCOUNT, CA)
+            .await
+            .unwrap();
+        let fingerprint = fixture
+            .manager
+            .list_smime_trust_anchors(ACCOUNT)
+            .await
+            .unwrap()[0]
+            .fingerprint
+            .clone();
+        fixture
+            .manager
+            .remove_smime_trust_anchor(ACCOUNT, &fingerprint)
+            .await
+            .unwrap();
+        let status = smime_after_round(&fixture, signed(GOOD, "confiable@vasak.test")).await;
+        assert!(!status.unwrap().valid);
+    }
+
+    /// El hardening del camino detached, sobre el procesamiento REAL: la entidad
+    /// firmada (`parts[0]`) no trae texto y la firma (`parts[1]`) viene reetiquetada
+    /// `text/plain` sin transfer-encoding ni disposición de adjunto (el verificador ignora sus headers y sólo
+    /// decodifica su cuerpo, así que la firma sigue valiendo). El veredicto es
+    /// «válido» y el cuerpo mostrado NO puede contener un solo byte de la firma:
+    /// nunca `valid = true` junto a bytes que no están firmados (vasak-mail#100).
+    #[test]
+    fn el_detached_valido_muestra_solo_la_entidad_firmada_y_no_la_parte_de_la_firma() {
+        use crate::smime_sign::test_support::{draft, PASSWORD};
+        use crate::smime_sign::{build_signed_message, detached_signature, TrustAnchor};
+        let identity = crate::store::smime_key::parse_pkcs12(GOOD, PASSWORD).unwrap();
+        let headers = crate::compose::build_message_headers(
+            &draft("confiable@vasak.test", "x"),
+            crate::smime_sign::test_support::MESSAGE_ID,
+            crate::smime_sign::test_support::DATE,
+        )
+        .unwrap();
+        // Sin texto renderable: lo único que `find_text` puede encontrar en el
+        // mensaje entero es la parte de la firma reetiquetada.
+        let content = "Content-Type: application/octet-stream\r\n\r\nAAAA";
+        let signature = detached_signature(
+            content.as_bytes(),
+            &identity.private_key_pkcs8,
+            &identity.certs,
+        )
+        .unwrap();
+        let message = build_signed_message(&headers, content, &signature);
+        let relabeled = message.replacen(
+            "Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"smime.p7s\"\r\n",
+            "Content-Type: text/plain\r\n",
+            1,
+        );
+        assert_ne!(relabeled, message, "la firma debe quedar reetiquetada");
+        let signature_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &signature);
+        let marker = &signature_b64[..40];
+
+        let anchors = TrustAnchor::from_ders(&[CA.to_vec()]);
+        let (row, _) = opened_rows_decrypting_trusted(
+            1,
+            relabeled.as_bytes(),
+            false,
+            None,
+            None,
+            &[],
+            &anchors,
+        );
+        assert_eq!(row.smime_status, Some(1), "la firma sigue siendo válida");
+        let text = row.text_body.unwrap_or_default();
+        assert!(
+            !text.contains(marker),
+            "el cuerpo mostró bytes de la parte de la firma: {text:?}"
+        );
+        assert!(
+            !row.html_body.unwrap_or_default().contains(marker),
+            "el html mostró bytes de la parte de la firma"
+        );
+    }
+
+    /// sign-then-encrypt: la firma de adentro (cadena buena, cifrado a nuestra
+    /// clave) se verifica contra el `From` del sobre y, con el ancla, es válida.
+    #[test]
+    fn el_firmado_y_cifrado_con_la_cadena_buena_es_valido_solo_con_el_ancla() {
+        use crate::smime_sign::test_support::{PASSWORD, RSA_P12};
+        use crate::smime_sign::TrustAnchor;
+        let identity = crate::store::smime_key::parse_pkcs12(RSA_P12, PASSWORD).unwrap();
+        let material = SmimeMaterial {
+            key: identity.private_key_pkcs8,
+            cert: identity.certs[0].clone(),
+        };
+        let anchors = TrustAnchor::from_ders(&[CA.to_vec()]);
+        let open = |anchors: &[TrustAnchor]| {
+            opened_rows_decrypting_trusted(
+                1,
+                SIGNED_ENCRYPTED,
+                false,
+                Some(&material),
+                None,
+                &[],
+                anchors,
+            )
+            .0
+        };
+
+        let trusted = open(&anchors);
+        assert_eq!(trusted.smime_status, Some(1));
+        assert_eq!(
+            trusted.smime_signer.as_deref(),
+            Some("confiable@vasak.test")
+        );
+        assert_eq!(trusted.smime_encrypted, Some(1));
+        assert!(trusted
+            .text_body
+            .unwrap()
+            .contains("mensaje secreto firmado con cadena"));
+
+        let untrusted = open(&[]);
+        assert_eq!(untrusted.smime_status, Some(0), "sin anclas: no verificado");
+        assert_eq!(
+            untrusted.smime_signer.as_deref(),
+            Some("confiable@vasak.test")
+        );
+        // `opened_rows_decrypting` (sin anclas) conserva el contrato de siempre.
+        let legacy =
+            opened_rows_decrypting(1, SIGNED_ENCRYPTED, false, Some(&material), None, &[]).0;
+        assert_eq!(legacy.smime_status, Some(0));
+    }
+}

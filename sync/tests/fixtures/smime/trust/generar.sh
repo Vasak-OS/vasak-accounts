@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Regenera los fixtures de confianza X.509 de S/MIME (vasak-mail#100).
+# Todo es descartable: claves y certs de juguete, sin valor fuera de las pruebas.
+# Uso: ./generar.sh   (necesita openssl >= 3.4 por -not_before/-not_after)
+# Deja en este directorio sólo lo público (ca*.der) y los .p12 (contraseña
+# `vasak-test`, hoja primero y luego los intermedios que viajan en el mensaje).
+set -euo pipefail
+OUT="$(cd "$(dirname "$0")" && pwd)"
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+cd "$W"
+PW=vasak-test
+GOOD_FROM=20260101000000Z
+GOOD_TO=20460101000000Z
+SAN="subjectAltName=email:confiable@vasak.test"
+
+key() { openssl genrsa -out "$1.key" "${2:-2048}" 2>/dev/null; }
+eckey() { openssl ecparam -name prime256v1 -genkey -noout -out "$1.key"; }
+
+# selfca <nombre> <CN> <basicConstraints> <keyUsage> [not_before] [not_after] [digest]
+selfca() {
+  openssl req -x509 -new -key "$1.key" -out "$1.pem" -subj "/CN=$2" -sha256 \
+    -not_before "${5:-$GOOD_FROM}" -not_after "${6:-$GOOD_TO}" \
+    -addext "basicConstraints=$3" -addext "keyUsage=$4"
+}
+
+# issue <nombre> <CN> <emisor> <extensiones|-> [digest] [not_before] [not_after]
+# (la clave <nombre>.key ya existe). Con `-` en extensiones sale un cert v1 sin ext.
+issue() {
+  openssl req -new -key "$1.key" -subj "/CN=$2" -out "$1.csr"
+  local ext=()
+  if [ "$4" != "-" ]; then printf '%b\n' "$4" > "$1.ext"; ext=(-extfile "$1.ext"); fi
+  openssl x509 -req -in "$1.csr" -CA "$3.pem" -CAkey "$3.key" -CAcreateserial \
+    -not_before "${6:-$GOOD_FROM}" -not_after "${7:-$GOOD_TO}" "-${5:-sha256}" \
+    "${ext[@]}" -out "$1.pem" 2>/dev/null
+}
+
+CA_EXT='basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign'
+CA0_EXT='basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign'
+LEAF_EXT="basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=emailProtection\n$SAN"
+
+# p12 <nombre> [pems de la cadena que viajan...]
+p12() {
+  local name="$1"; shift
+  : > "$name.chain"
+  for c in "$@"; do cat "$c.pem" >> "$name.chain"; done
+  if [ -s "$name.chain" ]; then
+    openssl pkcs12 -export -inkey "$name.key" -in "$name.pem" -certfile "$name.chain" \
+      -passout "pass:$PW" -out "$OUT/$name.p12"
+  else
+    openssl pkcs12 -export -inkey "$name.key" -in "$name.pem" -passout "pass:$PW" -out "$OUT/$name.p12"
+  fi
+}
+der() { openssl x509 -in "$1.pem" -outform DER -out "$OUT/$2.der"; }
+
+# ── La PKI buena: raíz → intermedio (pathlen 0) → hoja ─────────────────
+key ca;  selfca ca "VasakOS Test SMIME Root" "critical,CA:TRUE" "critical,keyCertSign,cRLSign"
+der ca ca
+key int; issue int "VasakOS Test SMIME Intermediate" ca "$CA0_EXT"
+der int ca-intermedio
+key hoja; issue hoja "Prueba Confiable" int "$LEAF_EXT"
+p12 hoja int; mv "$OUT/hoja.p12" "$OUT/hoja-cadena.p12"
+# La hoja directa bajo la raíz, sin intermedio.
+key directa; issue directa "Prueba Directa" ca "$LEAF_EXT"
+p12 directa; mv "$OUT/directa.p12" "$OUT/hoja-directa.p12"
+
+# ── Negativos de la hoja (todos bajo el intermedio bueno) ──────────────
+key vencida; issue vencida "Vencida" int "$LEAF_EXT" sha256 20200101000000Z 20210101000000Z
+p12 vencida int; mv "$OUT/vencida.p12" "$OUT/hoja-vencida.p12"
+key futura; issue futura "Futura" int "$LEAF_EXT" sha256 20990101000000Z 21000101000000Z
+p12 futura int; mv "$OUT/futura.p12" "$OUT/hoja-futura.p12"
+key eku; issue eku "EKU de servidor" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n$SAN"
+p12 eku int; mv "$OUT/eku.p12" "$OUT/hoja-eku-servidor.p12"
+key sineku; issue sineku "Sin EKU" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n$SAN"
+p12 sineku int; mv "$OUT/sineku.p12" "$OUT/hoja-sin-eku.p12"
+key anyeku; issue anyeku "EKU cualquiera" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=anyExtendedKeyUsage\n$SAN"
+p12 anyeku int; mv "$OUT/anyeku.p12" "$OUT/hoja-eku-cualquiera.p12"
+key ku; issue ku "Sin firmar" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,keyEncipherment\nextendedKeyUsage=emailProtection\n$SAN"
+p12 ku int; mv "$OUT/ku.p12" "$OUT/hoja-ku-sin-firma.p12"
+key nonrep; issue nonrep "No repudio" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,nonRepudiation\nextendedKeyUsage=emailProtection\n$SAN"
+p12 nonrep int; mv "$OUT/nonrep.p12" "$OUT/hoja-ku-no-repudio.p12"
+key sinsan; issue sinsan "Sin SAN" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=emailProtection"
+# F-06: el correo sólo en el emailAddress del subject, sin SAN.
+openssl req -new -key sinsan.key -subj "/CN=Sin SAN/emailAddress=confiable@vasak.test" -out sinsan.csr
+openssl x509 -req -in sinsan.csr -CA int.pem -CAkey int.key -CAcreateserial \
+  -not_before $GOOD_FROM -not_after $GOOD_TO -sha256 -extfile sinsan.ext -out sinsan.pem 2>/dev/null
+p12 sinsan int; mv "$OUT/sinsan.p12" "$OUT/hoja-sin-san.p12"
+key dns; issue dns "SAN sólo DNS" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=emailProtection\nsubjectAltName=DNS:confiable.vasak.test"
+p12 dns int; mv "$OUT/dns.p12" "$OUT/hoja-san-dns.p12"
+key multi; issue multi "SAN múltiple" int "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=emailProtection\nsubjectAltName=DNS:x.vasak.test,email:primero@vasak.test,email:Segundo@Vasak.Test"
+p12 multi int; mv "$OUT/multi.p12" "$OUT/hoja-san-multiple.p12"
+# Sin SAN, EKU ni keyUsage (sólo los identificadores de clave que openssl 4 agrega solo).
+key v1; issue v1 "Solo identificadores" int -
+p12 v1 int; mv "$OUT/v1.p12" "$OUT/hoja-solo-identificadores.p12"
+key crit; issue crit "Crítica desconocida" int "$LEAF_EXT\n1.2.3.4.5.6=critical,ASN1:NULL"
+p12 crit int; mv "$OUT/crit.p12" "$OUT/hoja-extension-critica.p12"
+key debil 1024; issue debil "RSA 1024" int "$LEAF_EXT"
+p12 debil int; mv "$OUT/debil.p12" "$OUT/hoja-rsa-1024.p12"
+key sha1; issue sha1 "Firma SHA-1" int "$LEAF_EXT" sha1
+p12 sha1 int; mv "$OUT/sha1.p12" "$OUT/hoja-firma-sha1.p12"
+key s384; issue s384 "Firma SHA-384" int "$LEAF_EXT" sha384
+p12 s384 int; mv "$OUT/s384.p12" "$OUT/hoja-firma-sha384.p12"
+key s512; issue s512 "Firma SHA-512" int "$LEAF_EXT" sha512
+p12 s512 int; mv "$OUT/s512.p12" "$OUT/hoja-firma-sha512.p12"
+
+# ── Negativos de la CA ─────────────────────────────────────────────────
+# Intermedio firmado con SHA-1 por la raíz.
+key int1; issue int1 "Intermedio SHA-1" ca "$CA0_EXT" sha1
+key h1; issue h1 "Bajo intermedio SHA-1" int1 "$LEAF_EXT"
+p12 h1 int1; mv "$OUT/h1.p12" "$OUT/hoja-intermedio-sha1.p12"
+# Intermedio sin cA (una hoja que firma a otra).
+key intn; issue intn "Intermedio no CA" ca "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,keyCertSign"
+key hn; issue hn "Bajo no CA" intn "$LEAF_EXT"
+p12 hn intn; mv "$OUT/hn.p12" "$OUT/hoja-intermedio-no-ca.p12"
+# Intermedio sin basicConstraints.
+key intb; issue intb "Intermedio sin BC" ca "keyUsage=critical,keyCertSign"
+key hb; issue hb "Bajo sin BC" intb "$LEAF_EXT"
+p12 hb intb; mv "$OUT/hb.p12" "$OUT/hoja-intermedio-sin-bc.p12"
+# Intermedio sin keyCertSign.
+key intk; issue intk "Intermedio sin keyCertSign" ca "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature"
+key hk; issue hk "Bajo sin keyCertSign" intk "$LEAF_EXT"
+p12 hk intk; mv "$OUT/hk.p12" "$OUT/hoja-intermedio-sin-keycertsign.p12"
+# Intermedio con EKU de servidor (encadenado de EKU) y con EKU de correo (ok).
+key inte; issue inte "Intermedio EKU servidor" ca "$CA0_EXT\nextendedKeyUsage=serverAuth"
+key he; issue he "Bajo EKU servidor" inte "$LEAF_EXT"
+p12 he inte; mv "$OUT/he.p12" "$OUT/hoja-intermedio-eku-servidor.p12"
+key intm; issue intm "Intermedio EKU correo" ca "$CA0_EXT\nextendedKeyUsage=emailProtection"
+key hm; issue hm "Bajo EKU correo" intm "$LEAF_EXT"
+p12 hm intm; mv "$OUT/hm.p12" "$OUT/hoja-intermedio-eku-correo.p12"
+# Intermedio vencido.
+key intv; issue intv "Intermedio vencido" ca "$CA0_EXT" sha256 20200101000000Z 20210101000000Z
+key hv; issue hv "Bajo vencido" intv "$LEAF_EXT"
+p12 hv intv; mv "$OUT/hv.p12" "$OUT/hoja-intermedio-vencido.p12"
+# Intermedio con nameConstraints crítica (no se entiende → falla cerrado).
+key intc; issue intc "Intermedio nameConstraints" ca "$CA_EXT\nnameConstraints=critical,permitted;email:.vasak.test"
+key hc; issue hc "Bajo nameConstraints" intc "$LEAF_EXT"
+p12 hc intc; mv "$OUT/hc.p12" "$OUT/hoja-intermedio-name-constraints.p12"
+# pathLen: raíz → A (pathlen 0) → B (CA) → hoja.
+key pa; issue pa "Intermedio A (pathlen 0)" ca "$CA0_EXT"
+key pb; issue pb "Intermedio B" pa "$CA_EXT"
+key hp; issue hp "Bajo A y B" pb "$LEAF_EXT"
+p12 hp pb pa; mv "$OUT/hp.p12" "$OUT/hoja-pathlen-excedido.p12"
+# Cadena de 12 intermedios (pasa el tope de profundidad).
+prev=ca
+for i in $(seq 1 12); do key d$i; issue d$i "Profundo $i" $prev "$CA_EXT"; prev=d$i; done
+key hd; issue hd "Muy profunda" d12 "$LEAF_EXT"
+deep=(); for i in $(seq 1 12); do deep+=(d$i); done
+der d5 ca-profundo-5
+p12 hd "${deep[@]}"; mv "$OUT/hd.p12" "$OUT/hoja-cadena-profunda.p12"
+
+# ── Anclas distintas ───────────────────────────────────────────────────
+# Raíz vencida con una hoja directa vigente.
+key cav; selfca cav "VasakOS Test Root vencida" "critical,CA:TRUE" "critical,keyCertSign" 20200101000000Z 20210101000000Z
+der cav ca-vencida
+key hav; issue hav "Bajo raíz vencida" cav "$LEAF_EXT"
+p12 hav; mv "$OUT/hav.p12" "$OUT/hoja-raiz-vencida.p12"
+# Ancla que no es CA (CA:FALSE) y una hoja bajo ella.
+key can; selfca can "VasakOS Test no CA" "critical,CA:FALSE" "critical,keyCertSign"
+der can ca-no-ca
+key han; issue han "Bajo ancla no CA" can "$LEAF_EXT"
+p12 han; mv "$OUT/han.p12" "$OUT/hoja-ancla-no-ca.p12"
+# Ancla con nameConstraints crítica.
+key cac; selfca cac "VasakOS Test Root nameConstraints" "critical,CA:TRUE" "critical,keyCertSign"
+# (selfca no admite una ext extra: se rearma con la ext crítica)
+openssl req -x509 -new -key cac.key -out cac.pem -subj "/CN=VasakOS Test Root nameConstraints" -sha256 \
+  -not_before $GOOD_FROM -not_after $GOOD_TO \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
+  -addext "nameConstraints=critical,permitted;email:.vasak.test"
+der cac ca-name-constraints
+key hac; issue hac "Bajo raíz nameConstraints" cac "$LEAF_EXT"
+p12 hac; mv "$OUT/hac.p12" "$OUT/hoja-raiz-name-constraints.p12"
+# La raíz con un tamaño débil: RSA 1024.
+key caw 1024; selfca caw "VasakOS Test Root RSA 1024" "critical,CA:TRUE" "critical,keyCertSign"
+der caw ca-rsa-1024
+key haw; issue haw "Bajo raíz débil" caw "$LEAF_EXT"
+p12 haw; mv "$OUT/haw.p12" "$OUT/hoja-raiz-rsa-1024.p12"
+
+# ── El atacante: usurpa el nombre de la raíz con otra clave ────────────
+# Misma CN que la raíz buena, otra clave: el nombre casa, la firma no.
+key fake; selfca fake "VasakOS Test SMIME Root" "critical,CA:TRUE" "critical,keyCertSign"
+key hf; issue hf "Usurpa el emisor" fake "$LEAF_EXT"
+p12 hf; mv "$OUT/hf.p12" "$OUT/hoja-emisor-usurpado.p12"
+# Cadena propia viajando en el mensaje: CA del atacante embebida, no es ancla.
+key atk; selfca atk "CA del atacante" "critical,CA:TRUE" "critical,keyCertSign"
+key ha; issue ha "Bajo la CA del atacante" atk "$LEAF_EXT"
+p12 ha atk; mv "$OUT/ha.p12" "$OUT/hoja-ca-del-atacante.p12"
+der atk ca-atacante
+
+# ── ECDSA P-256: raíz y hoja ───────────────────────────────────────────
+eckey cae
+openssl req -x509 -new -key cae.key -out cae.pem -subj "/CN=VasakOS Test EC Root" -sha256 \
+  -not_before $GOOD_FROM -not_after $GOOD_TO \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign"
+der cae ca-ec
+eckey hae; issue hae "Hoja EC" cae "$LEAF_EXT"
+p12 hae; mv "$OUT/hae.p12" "$OUT/hoja-ec.p12"
+# Hoja EC bajo la raíz RSA (la firma del emisor es RSA, la clave de la hoja EC).
+eckey hr; issue hr "Hoja EC bajo raíz RSA" ca "$LEAF_EXT"
+p12 hr; mv "$OUT/hr.p12" "$OUT/hoja-ec-bajo-raiz-rsa.p12"
+# Hoja RSA bajo la raíz EC (la firma del emisor es ECDSA).
+key hq; issue hq "Hoja RSA bajo raíz EC" cae "$LEAF_EXT"
+p12 hq; mv "$OUT/hq.p12" "$OUT/hoja-rsa-bajo-raiz-ec.p12"
+
+# ── El atacante de la issue: autofirmado, SAN del jefe de la víctima ───
+# Cumple TODO salvo el anclaje: EKU de correo, keyUsage, SAN y cA (lo que sale de un
+# `openssl req -x509` con las extensiones de correo). Sólo le falta una ancla.
+key yo
+openssl req -x509 -new -key yo.key -out yo.pem -subj "/CN=CEO falso" -sha256 \
+  -not_before $GOOD_FROM -not_after $GOOD_TO \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,digitalSignature,keyCertSign" \
+  -addext "extendedKeyUsage=emailProtection" \
+  -addext "subjectAltName=email:ceo@victima.test"
+p12 yo; mv "$OUT/yo.p12" "$OUT/hoja-autofirmada-atacante.p12"
+der yo ca-atacante-autofirmada
+
+# ── sign-then-encrypt: firmado por la hoja buena y cifrado a ../cert.pem ─
+printf 'Content-Type: text/plain; charset=utf-8\r\n\r\nmensaje secreto firmado con cadena\r\n' > body.txt
+openssl cms -sign -in body.txt -signer hoja.pem -inkey hoja.key -certfile hoja.chain \
+  -nodetach -md sha256 -out firmado.msg
+openssl cms -encrypt -aes256 -in firmado.msg -from confiable@vasak.test -to yo@vasak.test \
+  -subject "cifrado+firmado con cadena" -out "$OUT/cifrado-firmado-cadena.eml" "$OUT/../cert.pem"
+echo "listo: $(ls "$OUT" | grep -c -e '^hoja-' -e '^ca.*\.der') archivos"
