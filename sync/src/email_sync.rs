@@ -478,9 +478,13 @@ pub fn opened_rows_decrypting_trusted(
     let decrypted = smime_decrypted.as_ref().or(pgp_decrypted.as_ref());
     let inner: &[u8] = decrypted.map(|c| c.as_slice()).unwrap_or(raw);
 
-    // 2) S/MIME opaque firmado: el contenido real va dentro del PKCS#7; se muestra
-    //    su eContent. (El `multipart/signed` ya trae el contenido como parte normal.)
-    let unwrapped = crate::smime_sign::opaque_signed_content(inner);
+    // 2) S/MIME firmado: el cuerpo que se muestra es **sólo** la entidad que la firma
+    //    cubre, nunca otros bytes del mensaje. Opaque: el `eContent` dentro del PKCS#7.
+    //    Detached `multipart/signed`: la primera parte (la firmada), no el mensaje
+    //    entero, para que la parte de la firma —aunque venga etiquetada `text/plain`—
+    //    no pueda aparecer como cuerpo junto a un veredicto «válido».
+    let unwrapped = crate::smime_sign::opaque_signed_content(inner)
+        .or_else(|| crate::smime_sign::detached_signed_content(inner));
     let display: &[u8] = unwrapped.as_deref().unwrap_or(inner);
     // Un sobre cifrado que no se pudo abrir (`*_encrypted == Some(2)`, sin contenido
     // descifrado) no deja cuerpo: en S/MIME y PGP/MIME el sobre no es una parte de

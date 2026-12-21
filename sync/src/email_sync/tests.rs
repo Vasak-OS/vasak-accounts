@@ -1503,6 +1503,67 @@ mod confianza_smime {
         assert!(!status.unwrap().valid);
     }
 
+    /// El hardening del camino detached, sobre el procesamiento REAL: la entidad
+    /// firmada (`parts[0]`) no trae texto y la firma (`parts[1]`) viene reetiquetada
+    /// `text/plain` sin transfer-encoding ni disposición de adjunto (el verificador ignora sus headers y sólo
+    /// decodifica su cuerpo, así que la firma sigue valiendo). El veredicto es
+    /// «válido» y el cuerpo mostrado NO puede contener un solo byte de la firma:
+    /// nunca `valid = true` junto a bytes que no están firmados (vasak-mail#100).
+    #[test]
+    fn el_detached_valido_muestra_solo_la_entidad_firmada_y_no_la_parte_de_la_firma() {
+        use crate::smime_sign::test_support::{draft, PASSWORD};
+        use crate::smime_sign::{build_signed_message, detached_signature, TrustAnchor};
+        let identity = crate::store::smime_key::parse_pkcs12(GOOD, PASSWORD).unwrap();
+        let headers = crate::compose::build_message_headers(
+            &draft("confiable@vasak.test", "x"),
+            crate::smime_sign::test_support::MESSAGE_ID,
+            crate::smime_sign::test_support::DATE,
+        )
+        .unwrap();
+        // Sin texto renderable: lo único que `find_text` puede encontrar en el
+        // mensaje entero es la parte de la firma reetiquetada.
+        let content = "Content-Type: application/octet-stream\r\n\r\nAAAA";
+        let signature = detached_signature(
+            content.as_bytes(),
+            &identity.private_key_pkcs8,
+            &identity.certs,
+        )
+        .unwrap();
+        let message = build_signed_message(&headers, content, &signature);
+        let relabeled = message.replacen(
+            "Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"smime.p7s\"\r\n",
+            "Content-Type: text/plain\r\n",
+            1,
+        );
+        assert_ne!(relabeled, message, "la firma debe quedar reetiquetada");
+        let signature_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &signature);
+        let marker = &signature_b64[..40];
+
+        let anchors = TrustAnchor::from_ders(&[CA.to_vec()]);
+        let (row, _) = opened_rows_decrypting_trusted(
+            1,
+            relabeled.as_bytes(),
+            false,
+            None,
+            None,
+            &[],
+            &anchors,
+        );
+        assert_eq!(row.smime_status, Some(1), "la firma sigue siendo válida");
+        let text = row.text_body.unwrap_or_default();
+        assert!(
+            !text.contains(marker),
+            "el cuerpo mostró bytes de la parte de la firma: {text:?}"
+        );
+        assert!(
+            !row.html_body.unwrap_or_default().contains(marker),
+            "el html mostró bytes de la parte de la firma"
+        );
+    }
+
     /// sign-then-encrypt: la firma de adentro (cadena buena, cifrado a nuestra
     /// clave) se verifica contra el `From` del sobre y, con el ancla, es válida.
     #[test]

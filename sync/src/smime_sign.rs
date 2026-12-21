@@ -442,6 +442,42 @@ pub fn opaque_signed_content(raw: &[u8]) -> Option<Vec<u8>> {
     Some(sd.encap_content_info.econtent?.value().to_vec())
 }
 
+/// El contenido firmado de un `multipart/signed` detached de S/MIME: la **primera**
+/// parte (la entidad MIME que la firma cubre, con sus propios headers), byte a byte
+/// lo mismo que [`verify_message_with_from_trusted`] le pasa como contenido externo
+/// a `verify_signed_data`. Sirve para mostrar **sólo** la entidad autenticada y nunca
+/// bytes de la parte de la firma —igual que [`opaque_signed_content`] con el `eContent`—,
+/// cerrando el resquicio de que la segunda parte (la firma), etiquetada p. ej.
+/// `text/plain`, se cuele en el cuerpo renderizado junto a un veredicto «válido».
+/// `None` si no es un `multipart/signed` de S/MIME con exactamente dos partes (el
+/// mismo criterio que usa el verificador); en ese caso el cuerpo cae al crudo.
+pub fn detached_signed_content(raw: &[u8]) -> Option<Vec<u8>> {
+    let view = as_latin1(raw);
+    let (headers, body) = split_headers(&view);
+    let content_type = headers
+        .get("content-type")
+        .map(parse_content_type)
+        .unwrap_or_default();
+    if content_type.media_type != "multipart/signed" {
+        return None;
+    }
+    let is_pkcs7 = content_type
+        .protocol
+        .as_deref()
+        .is_some_and(|p| PKCS7_SIGNATURE_PROTOCOLS.contains(&p));
+    if !is_pkcs7 {
+        return None;
+    }
+    let boundary = content_type.boundary.as_deref()?;
+    let parts = split_parts(body, boundary);
+    if parts.len() != 2 {
+        return None;
+    }
+    // Idéntico a lo que el verificador firma: la primera parte sin el CRLF que
+    // pertenece a la frontera. Así la entidad mostrada es, byte a byte, la firmada.
+    Some(strip_one_trailing_crlf(from_latin1(parts[0])))
+}
+
 /// El DER de la firma de la parte `application/pkcs7-signature` (su cuerpo base64
 /// decodificado).
 fn signature_part(part: &str) -> Option<Vec<u8>> {
@@ -940,6 +976,8 @@ fn aes_cbc_decrypt(
 
 #[cfg(test)]
 mod decrypt_tests;
+#[cfg(test)]
+mod detached_content_tests;
 #[cfg(test)]
 mod edge_cases;
 #[cfg(test)]

@@ -430,12 +430,13 @@ fn no_duplicate_extensions(cert: &Certificate) -> bool {
     let Some(extensions) = &cert.tbs_certificate.extensions else {
         return true;
     };
-    // n diminuto (puñado de extensiones): O(n²) sin asignar es más simple que un set.
-    extensions.iter().enumerate().all(|(i, ext)| {
-        !extensions[i + 1..]
-            .iter()
-            .any(|other| other.extn_id == ext.extn_id)
-    })
+    // El emisor controla la cantidad de extensiones y un cert hostil puede traer
+    // decenas de miles dentro del límite de 1 MiB del mensaje. Un barrido O(n²) las
+    // convertiría en un freno de la sincronización, así que ordenamos los OID y
+    // buscamos adyacentes iguales: O(n log n), con una sola asignación acotada.
+    let mut oids: Vec<ObjectIdentifier> = extensions.iter().map(|ext| ext.extn_id).collect();
+    oids.sort_unstable();
+    oids.windows(2).all(|pair| pair[0] != pair[1])
 }
 
 fn find_extension(cert: &Certificate, oid: ObjectIdentifier) -> Option<&Extension> {
@@ -737,5 +738,55 @@ mod fix_tests {
             true,
         );
         assert!(ca_is_acceptable(&ca, NOW, 0));
+    }
+
+    /// Cantidad de extensiones de las pruebas de escala: más de lo que un cert real
+    /// trae, pero chica frente a lo que cabe en el límite de 1 MiB del mensaje.
+    const MANY_EXTENSIONS: u64 = 8_000;
+
+    /// Deja la hoja con `MANY_EXTENSIONS` extensiones de OID distinto (arco
+    /// 1.3.6.1.4.1.<i>); el valor es irrelevante para la detección de duplicados.
+    fn with_many_distinct_extensions(mut cert: Certificate) -> Certificate {
+        let exts = extensions_mut(&mut cert);
+        exts.clear();
+        for i in 0..MANY_EXTENSIONS {
+            exts.push(Extension {
+                extn_id: ObjectIdentifier::new(&format!("1.3.6.1.4.1.{i}")).unwrap(),
+                critical: false,
+                extn_value: OctetString::new(GARBAGE).unwrap(),
+            });
+        }
+        cert
+    }
+
+    #[test]
+    fn miles_de_extensiones_de_oid_distinto_no_cuentan_como_duplicadas() {
+        // Regresión de escala: el camino de muchas extensiones debe seguir aceptando únicos.
+        let cert = with_many_distinct_extensions(good_leaf());
+        assert_eq!(
+            cert.tbs_certificate.extensions.as_ref().unwrap().len(),
+            MANY_EXTENSIONS as usize
+        );
+        assert!(no_duplicate_extensions(&cert));
+    }
+
+    #[test]
+    fn un_duplicado_se_detecta_entre_miles_de_extensiones_sin_importar_su_posicion() {
+        for position in [
+            0,
+            MANY_EXTENSIONS as usize / 2,
+            MANY_EXTENSIONS as usize - 1,
+        ] {
+            let mut cert = with_many_distinct_extensions(good_leaf());
+            let exts = extensions_mut(&mut cert);
+            let copy = exts[position].clone();
+            // Al final y en el medio: el orden de aparición no puede esconder el repetido.
+            exts.push(copy.clone());
+            exts.insert(MANY_EXTENSIONS as usize / 3, copy);
+            assert!(
+                !no_duplicate_extensions(&cert),
+                "no detectó el duplicado de la posición {position}"
+            );
+        }
     }
 }
