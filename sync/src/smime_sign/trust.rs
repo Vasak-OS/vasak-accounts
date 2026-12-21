@@ -39,9 +39,8 @@
 //! válido, nunca cerrar uno que no deba. Follow-up si aparece la necesidad real.
 
 use const_oid::db::rfc5280::{
-    ANY_EXTENDED_KEY_USAGE, ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_BASIC_CONSTRAINTS,
-    ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE, ID_CE_SUBJECT_ALT_NAME, ID_CE_SUBJECT_KEY_IDENTIFIER,
-    ID_KP_EMAIL_PROTECTION,
+    ANY_EXTENDED_KEY_USAGE, ID_CE_BASIC_CONSTRAINTS, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
+    ID_CE_SUBJECT_ALT_NAME, ID_KP_EMAIL_PROTECTION,
 };
 use const_oid::db::rfc5912::{
     ECDSA_WITH_SHA_256, SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION,
@@ -62,16 +61,20 @@ const RSA_MIN_BITS: usize = 2048;
 /// Tope de profundidad de la cadena, para no recorrer sin fin un bag hostil.
 const MAX_CHAIN_DEPTH: usize = 8;
 
-/// Las extensiones **críticas** que esta etapa sabe procesar. Una extensión crítica
-/// con cualquier otro OID (p. ej. `nameConstraints`, `policyConstraints`) hace fallar
-/// cerrado: no se puede honrar lo que no se entiende (RFC 5280 §4.2).
-const UNDERSTOOD_CRITICAL: [ObjectIdentifier; 6] = [
+/// Las extensiones **críticas** que esta etapa sabe **procesar** (no sólo reconocer):
+/// decodifica su valor y actúa sobre él. Toda crítica fuera de esta lista hace fallar
+/// cerrado, porque «entender» es procesar, no sólo conocer el nombre (RFC 5280 §4.2,
+/// «a critical extension that contains information that it cannot process»). Por eso
+/// NO están acá `authorityKeyIdentifier`/`subjectKeyIdentifier`: el encadenado es por
+/// igualdad del `Name` (subject == issuer), nunca por key-id, así que su valor no se
+/// procesa —y RFC 5280 §4.2.1.1/§4.2.1.2 exige que sean non-critical de todos modos,
+/// con lo que una AKI/SKI crítica ya es no-conformante—. Tampoco `nameConstraints` ni
+/// `policyConstraints`. (Una AKI/SKI **non-critical** no pasa por este filtro, intacta.)
+const UNDERSTOOD_CRITICAL: [ObjectIdentifier; 4] = [
     ID_CE_BASIC_CONSTRAINTS,
     ID_CE_KEY_USAGE,
     ID_CE_EXT_KEY_USAGE,
     ID_CE_SUBJECT_ALT_NAME,
-    ID_CE_AUTHORITY_KEY_IDENTIFIER,
-    ID_CE_SUBJECT_KEY_IDENTIFIER,
 ];
 
 /// Un ancla de confianza: un certificado que la persona u organización marcó como
@@ -464,14 +467,16 @@ fn already_in_chain(chain: &[&Certificate], cert: &Certificate) -> bool {
 /// la firma, así que se puede mutar el cert sin volver a firmarlo.
 #[cfg(test)]
 mod fix_tests {
+    use super::super::test_support::PASSWORD;
     use super::*;
     use crate::store::smime_key::parse_pkcs12;
-    use const_oid::db::rfc5280::ID_CE_KEY_USAGE;
+    use const_oid::db::rfc5280::{
+        ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_KEY_USAGE, ID_CE_SUBJECT_KEY_IDENTIFIER,
+    };
     use der::asn1::OctetString;
 
     /// Dentro de la vigencia de los certs de prueba (2026-12-21 00:00 UTC).
     const NOW: u64 = 1_797_811_200;
-    const PASSWORD: &[u8] = b"vasak-test";
     const LEAF_P12: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/smime/trust/hoja-cadena.p12"
@@ -524,6 +529,112 @@ mod fix_tests {
         let copy = exts[0].clone();
         exts.push(copy);
         cert
+    }
+
+    /// Un key-id de 20 bytes (el largo de un SHA-1), el contenido típico de AKI/SKI.
+    const KEY_ID: [u8; 20] = [0xA5; 20];
+
+    /// `SubjectKeyIdentifier ::= OCTET STRING`, DER bien formado (`04 14 <20 bytes>`).
+    fn well_formed_ski() -> OctetString {
+        let mut der = vec![0x04, 0x14];
+        der.extend_from_slice(&KEY_ID);
+        OctetString::new(der).unwrap()
+    }
+
+    /// `AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] ... }`, DER bien formado.
+    fn well_formed_aki() -> OctetString {
+        let mut der = vec![0x30, 0x16, 0x80, 0x14];
+        der.extend_from_slice(&KEY_ID);
+        OctetString::new(der).unwrap()
+    }
+
+    /// Deja una única extensión `oid` con valor bien formado y la criticidad dada
+    /// (quita antes la que ya hubiera, para no disparar el rechazo por OID duplicado:
+    /// la prueba debe aislar la criticidad, no otra causa).
+    fn with_key_identifier(
+        mut cert: Certificate,
+        oid: ObjectIdentifier,
+        value: OctetString,
+        critical: bool,
+    ) -> Certificate {
+        let exts = extensions_mut(&mut cert);
+        exts.retain(|e| e.extn_id != oid);
+        exts.push(Extension {
+            extn_id: oid,
+            critical,
+            extn_value: value,
+        });
+        cert
+    }
+
+    #[test]
+    fn una_ski_critica_bien_formada_en_la_hoja_se_rechaza() {
+        // El motor no procesa SKI (encadena por Name): una crítica no se puede honrar (RFC 5280 §4.2).
+        let leaf = with_key_identifier(
+            good_leaf(),
+            ID_CE_SUBJECT_KEY_IDENTIFIER,
+            well_formed_ski(),
+            true,
+        );
+        assert!(!leaf_is_acceptable(&leaf, NOW));
+    }
+
+    #[test]
+    fn una_ski_critica_bien_formada_en_la_ca_se_rechaza() {
+        let ca = with_key_identifier(
+            good_ca(),
+            ID_CE_SUBJECT_KEY_IDENTIFIER,
+            well_formed_ski(),
+            true,
+        );
+        assert!(!ca_is_acceptable(&ca, NOW, 0));
+    }
+
+    #[test]
+    fn una_aki_critica_bien_formada_en_la_hoja_se_rechaza() {
+        let leaf = with_key_identifier(
+            good_leaf(),
+            ID_CE_AUTHORITY_KEY_IDENTIFIER,
+            well_formed_aki(),
+            true,
+        );
+        assert!(!leaf_is_acceptable(&leaf, NOW));
+    }
+
+    #[test]
+    fn una_aki_critica_bien_formada_en_la_ca_se_rechaza() {
+        let ca = with_key_identifier(
+            good_ca(),
+            ID_CE_AUTHORITY_KEY_IDENTIFIER,
+            well_formed_aki(),
+            true,
+        );
+        assert!(!ca_is_acceptable(&ca, NOW, 0));
+    }
+
+    #[test]
+    fn una_ski_y_una_aki_non_critical_bien_formadas_siguen_aceptadas() {
+        // Control: el fix sólo cierra la variante crítica; las non-critical no cambian.
+        let leaf = with_key_identifier(
+            good_leaf(),
+            ID_CE_SUBJECT_KEY_IDENTIFIER,
+            well_formed_ski(),
+            false,
+        );
+        let leaf = with_key_identifier(
+            leaf,
+            ID_CE_AUTHORITY_KEY_IDENTIFIER,
+            well_formed_aki(),
+            false,
+        );
+        assert!(leaf_is_acceptable(&leaf, NOW));
+        let ca = with_key_identifier(
+            good_ca(),
+            ID_CE_SUBJECT_KEY_IDENTIFIER,
+            well_formed_ski(),
+            false,
+        );
+        assert!(ca_is_acceptable(&ca, NOW, 0));
     }
 
     #[test]
