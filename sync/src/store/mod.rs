@@ -51,6 +51,7 @@ pub mod queue;
 pub mod readers;
 pub mod reminder_snooze;
 pub mod smime_key;
+pub mod smime_trust;
 pub mod snooze;
 
 use std::collections::BTreeMap;
@@ -639,7 +640,7 @@ mod tests {
             .connection()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, 22);
     }
 
     /// 0700 la carpeta y 0600 los tres archivos, y otra vez en cada apertura si

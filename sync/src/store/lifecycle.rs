@@ -100,7 +100,8 @@ use tokio::sync::Mutex;
 use super::key::{KeyError, KeySource, StoreKey};
 use super::paths::{self, StorePaths};
 use super::readers::ReadPool;
-use super::{LogLevel, Store, StoreError};
+use super::smime_trust::SmimeAnchorInfo;
+use super::{classify, LogLevel, Store, StoreError};
 
 /// Las capacidades de una cuenta que van a tener lugar en el almacén.
 pub const STORE_AREAS: [&str; 3] = ["email", "calendar", "contacts"];
@@ -1188,6 +1189,92 @@ impl<K: KeySource> StoreManager<K> {
             Some(trimmed.to_string())
         };
         settings.save(&locations.settings)
+    }
+
+    /// Los certificados ancla S/MIME de una cuenta, en DER y en orden de
+    /// inserción. Es lo que el motor de verificación consume para validar la
+    /// cadena X.509 de una firma (`vasak-mail#100`). **Vacío por defecto**: sin
+    /// anclas no hay con qué confiar —fail-safe—.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn smime_trust_anchors(&self, account_id: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        paths::validate_account_id(account_id)?;
+        {
+            let inner = self.inner.lock().await;
+            Self::require_listed(&inner, account_id)?;
+        }
+        self.with_store(account_id, |store| {
+            store.smime_trust_anchors().map_err(classify)
+        })
+        .await
+    }
+
+    /// Agrega un certificado ancla S/MIME a una cuenta. Devuelve `true` si se
+    /// insertó y `false` si ya estaba (misma huella). Si el DER no es un
+    /// certificado válido, [`StoreError::InvalidArgument`].
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn add_smime_trust_anchor(
+        &self,
+        account_id: &str,
+        cert_der: &[u8],
+    ) -> Result<bool, StoreError> {
+        paths::validate_account_id(account_id)?;
+        {
+            let inner = self.inner.lock().await;
+            Self::require_listed(&inner, account_id)?;
+        }
+        let cert_der = cert_der.to_vec();
+        self.with_store(account_id, move |store| {
+            store.add_smime_trust_anchor(&cert_der)
+        })
+        .await
+    }
+
+    /// Borra la ancla S/MIME de una huella en una cuenta. `true` si borró una
+    /// fila, `false` si no había ninguna con esa huella.
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn remove_smime_trust_anchor(
+        &self,
+        account_id: &str,
+        fingerprint: &str,
+    ) -> Result<bool, StoreError> {
+        paths::validate_account_id(account_id)?;
+        {
+            let inner = self.inner.lock().await;
+            Self::require_listed(&inner, account_id)?;
+        }
+        let fingerprint = fingerprint.to_string();
+        self.with_store(account_id, move |store| {
+            store
+                .remove_smime_trust_anchor(&fingerprint)
+                .map_err(classify)
+        })
+        .await
+    }
+
+    /// Las anclas S/MIME de una cuenta para mostrar: huella, `Subject` legible y
+    /// vencimiento, en orden de inserción. **Vacío por defecto.**
+    ///
+    /// Sólo para una cuenta del último `ListAccounts` bueno (ver
+    /// [`Self::require_listed`]).
+    pub async fn list_smime_trust_anchors(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<SmimeAnchorInfo>, StoreError> {
+        paths::validate_account_id(account_id)?;
+        {
+            let inner = self.inner.lock().await;
+            Self::require_listed(&inner, account_id)?;
+        }
+        self.with_store(account_id, |store| {
+            store.list_smime_trust_anchors().map_err(classify)
+        })
+        .await
     }
 
     /// Una cuenta del último listado bueno, para los comandos que la nombran.
@@ -4275,6 +4362,117 @@ mod tests {
                 "{vacio:?}"
             );
             assert_eq!(f.settings().trusted_authserv_id("cuenta"), None);
+        }
+    }
+
+    /// Las anclas S/MIME de una cuenta: nacen vacías (fail-safe), se agregan sin
+    /// duplicar, se listan y se quitan por huella; y son **por cuenta**.
+    #[tokio::test]
+    async fn las_anclas_smime_se_agregan_listan_y_quitan_por_cuenta() {
+        const CA: &[u8] = include_bytes!("../../tests/fixtures/smime/trust/ca.der");
+        let f = Fixture::new("anclas-manager");
+        f.list(listing(&["cuenta", "otra"])).await;
+        assert!(f
+            .manager
+            .smime_trust_anchors("cuenta")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(f
+            .manager
+            .list_smime_trust_anchors("cuenta")
+            .await
+            .unwrap()
+            .is_empty());
+
+        assert!(f
+            .manager
+            .add_smime_trust_anchor("cuenta", CA)
+            .await
+            .unwrap());
+        assert!(
+            !f.manager
+                .add_smime_trust_anchor("cuenta", CA)
+                .await
+                .unwrap(),
+            "la misma huella no se duplica"
+        );
+        assert_eq!(
+            f.manager.smime_trust_anchors("cuenta").await.unwrap(),
+            vec![CA.to_vec()]
+        );
+        let listed = f.manager.list_smime_trust_anchors("cuenta").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].subject, "CN=VasakOS Test SMIME Root");
+        // Es por cuenta: la otra sigue sin anclas.
+        assert!(f
+            .manager
+            .smime_trust_anchors("otra")
+            .await
+            .unwrap()
+            .is_empty());
+
+        let fingerprint = listed[0].fingerprint.clone();
+        assert!(!f
+            .manager
+            .remove_smime_trust_anchor("cuenta", "otra-huella")
+            .await
+            .unwrap());
+        assert!(f
+            .manager
+            .remove_smime_trust_anchor("cuenta", &fingerprint)
+            .await
+            .unwrap());
+        assert!(f
+            .manager
+            .smime_trust_anchors("cuenta")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Un DER que no es un certificado (`InvalidArgument`), un id con barra o una
+    /// cuenta que no está en el último listado (cuenta inválida o desconocida), y
+    /// nada se guarda.
+    #[tokio::test]
+    async fn las_anclas_smime_rechazan_basura_y_cuentas_desconocidas() {
+        const CA: &[u8] = include_bytes!("../../tests/fixtures/smime/trust/ca.der");
+        let f = Fixture::new("anclas-rechazo");
+        f.list(listing(&["cuenta"])).await;
+
+        let error = f
+            .manager
+            .add_smime_trust_anchor("cuenta", b"basura")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidArgument(_)),
+            "dio {error:?}"
+        );
+        assert!(f
+            .manager
+            .smime_trust_anchors("cuenta")
+            .await
+            .unwrap()
+            .is_empty());
+
+        for bad in ["../cuenta", "desconocida"] {
+            assert!(matches!(
+                f.manager.smime_trust_anchors(bad).await,
+                Err(StoreError::InvalidAccountId(_) | StoreError::UnknownAccount(_))
+            ));
+            assert!(matches!(
+                f.manager.add_smime_trust_anchor(bad, CA).await,
+                Err(StoreError::InvalidAccountId(_) | StoreError::UnknownAccount(_))
+            ));
+            assert!(matches!(
+                f.manager.remove_smime_trust_anchor(bad, "x").await,
+                Err(StoreError::InvalidAccountId(_) | StoreError::UnknownAccount(_))
+            ));
+            assert!(matches!(
+                f.manager.list_smime_trust_anchors(bad).await,
+                Err(StoreError::InvalidAccountId(_) | StoreError::UnknownAccount(_))
+            ));
         }
     }
 

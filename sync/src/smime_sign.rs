@@ -51,6 +51,9 @@ use crate::message::{
     as_latin1, from_latin1, parse_content_type, parse_sender, split_headers, split_parts,
 };
 
+mod trust;
+pub use trust::TrustAnchor;
+
 const ID_DATA: ObjectIdentifier = const_oid::db::rfc5911::ID_DATA;
 const ID_SIGNED_DATA: ObjectIdentifier = const_oid::db::rfc5911::ID_SIGNED_DATA;
 const ID_ENVELOPED_DATA: ObjectIdentifier = const_oid::db::rfc5911::ID_ENVELOPED_DATA;
@@ -114,9 +117,17 @@ pub enum Verification {
     /// No venía firmado.
     NotSigned,
     /// Firmado, con la firma criptográfica + digest + binding al `From` en orden,
-    /// pero **sin** validar la confianza X.509 (follow-up). Trae el firmante. La
-    /// ventana muestra «firmado, no verificado — <firmante>», **nunca «válido»**.
+    /// pero la **confianza X.509 no cerró**: la cadena de la hoja no llega a un ancla
+    /// configurada (el caso por omisión, sin anclas), o algún chequeo de confianza
+    /// falló. Trae el firmante. La ventana muestra «firmado, no verificado —
+    /// <firmante>», **nunca «válido»**.
     SignedUntrusted(String),
+    /// Firmado **y de confianza**: además de la firma + digest + binding, la cadena de
+    /// la hoja cerró hasta un ancla de confianza configurada, con vigencia, uso de
+    /// clave, EKU `emailProtection` y binding por SAN rfc822 en orden (ver
+    /// [`trust`]). Trae el firmante. Es lo único que habilita «válido» (`valid=true`).
+    /// No cubre revocación (follow-up): el flag no promete «no revocado».
+    SignedTrusted(String),
     /// Firmado pero la firma no se pudo comprobar (rota, digest que no coincide,
     /// firmante que no liga al `From`). El motivo es para el diario.
     Unverified(String),
@@ -314,14 +325,32 @@ pub fn message_from(raw: &[u8]) -> String {
 /// firma va sobre los bytes exactos, no sobre el cuerpo decodificado). El `From`
 /// se toma del propio mensaje.
 pub fn verify_message(raw: &[u8]) -> Verification {
+    verify_message_trusted(raw, &[])
+}
+
+/// Como [`verify_message`], pero con las **anclas de confianza S/MIME** de la cuenta:
+/// si la cadena del firmante cierra hasta un ancla, el resultado puede ser
+/// [`Verification::SignedTrusted`] («válido»). Con `&[]` (sin anclas, fail-safe)
+/// equivale a [`verify_message`]: nunca «válido».
+pub fn verify_message_trusted(raw: &[u8], anchors: &[TrustAnchor]) -> Verification {
     let from = message_from(raw);
-    verify_message_with_from(raw, &from)
+    verify_message_with_from_trusted(raw, &from, anchors)
 }
 
 /// Como [`verify_message`], pero el `From` para ligar el firmante se pasa aparte:
 /// al descifrar un sign-then-encrypt, el contenido firmado no trae `From` (está en
 /// el sobre de afuera), así que se liga contra ése.
 pub fn verify_message_with_from(raw: &[u8], from: &str) -> Verification {
+    verify_message_with_from_trusted(raw, from, &[])
+}
+
+/// Como [`verify_message_with_from`], pero con las anclas de confianza S/MIME para
+/// poder afirmar «válido» ([`Verification::SignedTrusted`]) cuando la cadena cierra.
+pub fn verify_message_with_from_trusted(
+    raw: &[u8],
+    from: &str,
+    anchors: &[TrustAnchor],
+) -> Verification {
     let view = as_latin1(raw);
     let (headers, body) = split_headers(&view);
     let content_type = headers
@@ -360,7 +389,7 @@ pub fn verify_message_with_from(raw: &[u8], from: &str) -> Verification {
                 Some(der) => der,
                 None => return Verification::Unverified("firma pkcs7 ilegible".into()),
             };
-            verify_signed_data(&signature_der, Some(&signed_content), from)
+            verify_signed_data(&signature_der, Some(&signed_content), from, anchors)
         }
         "application/pkcs7-mime" | "application/x-pkcs7-mime" => {
             // Opaque: el cuerpo base64 es el `ContentInfo`. El tipo real lo dice
@@ -371,7 +400,7 @@ pub fn verify_message_with_from(raw: &[u8], from: &str) -> Verification {
                 Err(_) => return Verification::Unverified("pkcs7-mime base64 ilegible".into()),
             };
             match ContentInfo::from_der(&der).map(|ci| ci.content_type) {
-                Ok(oid) if oid == ID_SIGNED_DATA => verify_signed_data(&der, None, from),
+                Ok(oid) if oid == ID_SIGNED_DATA => verify_signed_data(&der, None, from, anchors),
                 Ok(oid) if oid == ID_ENVELOPED_DATA => Verification::NotSigned,
                 Ok(_) => Verification::NotSigned,
                 Err(e) => Verification::Unverified(format!("pkcs7-mime ilegible: {e}")),
@@ -424,7 +453,12 @@ fn signature_part(part: &str) -> Option<Vec<u8>> {
 
 /// El `SignedData`, con el contenido externo (`multipart/signed`) o embebido
 /// (opaque), ligando el firmante a `from`.
-fn verify_signed_data(der: &[u8], external: Option<&[u8]>, from: &str) -> Verification {
+fn verify_signed_data(
+    der: &[u8],
+    external: Option<&[u8]>,
+    from: &str,
+    anchors: &[TrustAnchor],
+) -> Verification {
     let ci = match ContentInfo::from_der(der) {
         Ok(ci) => ci,
         Err(e) => return Verification::Unverified(format!("ContentInfo: {e}")),
@@ -502,10 +536,39 @@ fn verify_signed_data(der: &[u8], external: Option<&[u8]>, from: &str) -> Verifi
         return Verification::Unverified("el firmante no coincide con el From".into());
     }
 
-    // Todo lo criptográfico cerró, pero sin validación de confianza X.509 esto NO
-    // es «válido»: lo más que se afirma es «firmado, no verificado — <firmante>».
-    // Ver el doc del módulo y `Verification::SignedUntrusted`.
+    // Todo lo criptográfico y el binding al From cerraron. Última etapa: la
+    // validación de confianza X.509. Si la cadena de la hoja cierra hasta un ancla
+    // configurada —y el From liga por un SAN rfc822 de la hoja (no por el emailAddress
+    // legado del subject)— es «válido» (`SignedTrusted`). Si no —sin anclas, que es el
+    // caso por omisión fail-safe, o cadena/chequeos que no cierran— se queda honesto
+    // en «firmado, no verificado». Ver el módulo [`trust`].
+    let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
+    let embedded = embedded_certificates(&sd);
+    if trust::binds_via_san_rfc822(&cert, from)
+        && trust::is_trusted(&cert, &embedded, anchors, now_unix)
+    {
+        return Verification::SignedTrusted(from.to_string());
+    }
     Verification::SignedUntrusted(from.to_string())
+}
+
+/// Los certificados embebidos en el `SignedData` (posibles intermedios para armar la
+/// cadena). **Nunca** son anclas de confianza: vienen dentro del mensaje, los pone
+/// quien lo manda (ver [`trust`]).
+fn embedded_certificates(sd: &SignedData) -> Vec<Certificate> {
+    sd.certificates
+        .as_ref()
+        .map(|certs| {
+            certs
+                .0
+                .iter()
+                .filter_map(|choice| match choice {
+                    CertificateChoices::Certificate(cert) => Some(cert.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// El cert embebido cuyo emisor+serie coincide con el `sid` del firmante.
@@ -881,6 +944,8 @@ mod decrypt_tests;
 mod edge_cases;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod trust_tests;
 
 #[cfg(test)]
 mod round_trip {
