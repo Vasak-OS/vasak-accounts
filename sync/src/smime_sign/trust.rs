@@ -28,6 +28,15 @@
 //! certificado soportadas: RSA PKCS#1 v1.5 con SHA-256/384/512 y ECDSA P-256 con
 //! SHA-256; cualquier otra (SHA-1, MD5, RSASSA-PSS, ECDSA P-384/512) cae a «no
 //! confiable», nunca a «válido». Follow-up: revocación y más algoritmos.
+//!
+//! **Simplificaciones conservadoras (rechazan de más, nunca «válido» de más):** el
+//! `pathLenConstraint` cuenta cada intermedio embebido, sin descontar los self-issued
+//! que RFC 5280 §4.2.1.9 excluye (puede rechazar un rollover de clave de una CA que
+//! aparezca como intermedio self-issued); y ante varios emisores con el mismo
+//! `subject` (un ancla vencida junto a su renovada con la misma clave, o intermedios
+//! cross-signed) se prueba sólo el primero que casa nombre+firma, sin reintentar con
+//! los otros si ése falla sus chequeos. Las dos pueden rechazar un camino de rollover
+//! válido, nunca cerrar uno que no deba. Follow-up si aparece la necesidad real.
 
 use const_oid::db::rfc5280::{
     ANY_EXTENDED_KEY_USAGE, ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_BASIC_CONSTRAINTS,
@@ -198,7 +207,8 @@ pub(crate) fn binds_via_san_rfc822(leaf: &Certificate, from: &str) -> bool {
 
 /// Chequeos de la hoja como **entidad final** de correo.
 fn leaf_is_acceptable(leaf: &Certificate, now_unix: u64) -> bool {
-    is_within_validity(leaf, now_unix)
+    no_duplicate_extensions(leaf)
+        && is_within_validity(leaf, now_unix)
         && critical_extensions_understood(leaf)
         && key_is_strong(leaf)
         && leaf_key_usage_ok(leaf)
@@ -209,7 +219,8 @@ fn leaf_is_acceptable(leaf: &Certificate, now_unix: u64) -> bool {
 /// sólida, `cA=TRUE`, `keyCertSign` si declara `keyUsage`, EKU encadenado si trae EKU,
 /// y `pathLen` que admita los `intermediates_below` que cuelgan debajo.
 fn ca_is_acceptable(ca: &Certificate, now_unix: u64, intermediates_below: usize) -> bool {
-    is_within_validity(ca, now_unix)
+    no_duplicate_extensions(ca)
+        && is_within_validity(ca, now_unix)
         && critical_extensions_understood(ca)
         && key_is_strong(ca)
         && ca_basic_constraints_ok(ca, intermediates_below)
@@ -228,7 +239,8 @@ fn is_within_validity(cert: &Certificate, now_unix: u64) -> bool {
 /// `basicConstraints` presente con `cA=TRUE`; si trae `pathLenConstraint`, tiene que
 /// admitir los intermedios que cuelgan debajo. Sin `basicConstraints` no es CA.
 fn ca_basic_constraints_ok(ca: &Certificate, intermediates_below: usize) -> bool {
-    let Some(bc) = decode_extension::<BasicConstraints>(ca, ID_CE_BASIC_CONSTRAINTS) else {
+    // Ausente o ilegible: no es una CA utilizable (fallar cerrado en los dos casos).
+    let Ok(Some(bc)) = read_extension::<BasicConstraints>(ca, ID_CE_BASIC_CONSTRAINTS) else {
         return false;
     };
     if !bc.ca {
@@ -240,29 +252,33 @@ fn ca_basic_constraints_ok(ca: &Certificate, intermediates_below: usize) -> bool
     }
 }
 
-/// Si la CA declara `keyUsage`, tiene que asertar `keyCertSign`.
+/// Si la CA declara `keyUsage`, tiene que asertar `keyCertSign`. Una `keyUsage`
+/// presente pero ilegible falla cerrado (no se confunde con ausente).
 fn ca_key_usage_ok(ca: &Certificate) -> bool {
-    match decode_extension::<KeyUsage>(ca, ID_CE_KEY_USAGE) {
-        Some(ku) => ku.key_cert_sign(),
-        None => true,
+    match read_extension::<KeyUsage>(ca, ID_CE_KEY_USAGE) {
+        Ok(None) => true,
+        Ok(Some(ku)) => ku.key_cert_sign(),
+        Err(()) => false,
     }
 }
 
 /// Si la CA trae EKU, la cadena de EKU tiene que incluir `emailProtection` o
 /// `anyExtendedKeyUsage` (encadenado de EKU, RFC 5280).
 fn ca_eku_chaining_ok(ca: &Certificate) -> bool {
-    match decode_extension::<ExtendedKeyUsage>(ca, ID_CE_EXT_KEY_USAGE) {
-        Some(eku) => eku_allows_email(&eku),
-        None => true,
+    match read_extension::<ExtendedKeyUsage>(ca, ID_CE_EXT_KEY_USAGE) {
+        Ok(None) => true,
+        Ok(Some(eku)) => eku_allows_email(&eku),
+        Err(()) => false,
     }
 }
 
 /// La hoja, si declara `keyUsage`, tiene que servir para firmar
 /// (`digitalSignature` o `nonRepudiation`).
 fn leaf_key_usage_ok(leaf: &Certificate) -> bool {
-    match decode_extension::<KeyUsage>(leaf, ID_CE_KEY_USAGE) {
-        Some(ku) => ku.digital_signature() || ku.non_repudiation(),
-        None => true,
+    match read_extension::<KeyUsage>(leaf, ID_CE_KEY_USAGE) {
+        Ok(None) => true,
+        Ok(Some(ku)) => ku.digital_signature() || ku.non_repudiation(),
+        Err(()) => false,
     }
 }
 
@@ -270,9 +286,10 @@ fn leaf_key_usage_ok(leaf: &Certificate) -> bool {
 /// Sin EKU de correo no se afirma «válido» (S/MIME BR): un cert de TLS-server o
 /// code-signing no autoriza identidad de correo.
 fn leaf_has_email_protection(leaf: &Certificate) -> bool {
-    match decode_extension::<ExtendedKeyUsage>(leaf, ID_CE_EXT_KEY_USAGE) {
-        Some(eku) => eku_allows_email(&eku),
-        None => false,
+    match read_extension::<ExtendedKeyUsage>(leaf, ID_CE_EXT_KEY_USAGE) {
+        Ok(Some(eku)) => eku_allows_email(&eku),
+        // Ausente o ilegible: sin un EKU de correo legible no se afirma «válido».
+        Ok(None) | Err(()) => false,
     }
 }
 
@@ -376,13 +393,39 @@ fn ecdsa_p256_verify(spki_der: &[u8], message: &[u8], signature: &[u8]) -> bool 
     key.verify(message, &sig).is_ok()
 }
 
-/// Decodifica una extensión tipada por su OID, o `None` si falta o no decodifica.
-fn decode_extension<T>(cert: &Certificate, oid: ObjectIdentifier) -> Option<T>
+/// Lee una extensión tipada por su OID distinguiendo **ausente** de **presente pero
+/// ilegible**: `Ok(None)` si falta, `Ok(Some(v))` si está y decodifica, `Err(())` si
+/// está presente pero su valor no decodifica. Una extensión reconocida por OID cuyo
+/// valor es ilegible es, a los fines de la confianza, una que **no se entiende**: el
+/// llamador la trata como fallo cerrado, nunca como ausente (RFC 5280 §4.2 y el
+/// contrato de este módulo: toda crítica no entendida hace fallar cerrado).
+fn read_extension<T>(cert: &Certificate, oid: ObjectIdentifier) -> Result<Option<T>, ()>
 where
     T: for<'a> der::Decode<'a>,
 {
-    let ext = find_extension(cert, oid)?;
-    T::from_der(ext.extn_value.as_bytes()).ok()
+    match find_extension(cert, oid) {
+        None => Ok(None),
+        Some(ext) => match T::from_der(ext.extn_value.as_bytes()) {
+            Ok(value) => Ok(Some(value)),
+            Err(_) => Err(()),
+        },
+    }
+}
+
+/// RFC 5280 §4.2: «A certificate MUST NOT include more than one instance of a
+/// particular extension». Un OID de extensión repetido es un cert malformado y se
+/// rechaza antes de evaluar nada más: si no, el `find_extension` de primer-match
+/// podría pasar por alto un segundo valor hostil (p. ej. una segunda `keyUsage`).
+fn no_duplicate_extensions(cert: &Certificate) -> bool {
+    let Some(extensions) = &cert.tbs_certificate.extensions else {
+        return true;
+    };
+    // n diminuto (puñado de extensiones): O(n²) sin asignar es más simple que un set.
+    extensions.iter().enumerate().all(|(i, ext)| {
+        !extensions[i + 1..]
+            .iter()
+            .any(|other| other.extn_id == ext.extn_id)
+    })
 }
 
 fn find_extension(cert: &Certificate, oid: ObjectIdentifier) -> Option<&Extension> {
@@ -413,4 +456,109 @@ fn already_in_chain(chain: &[&Certificate], cert: &Certificate) -> bool {
     chain
         .iter()
         .any(|c| c.to_der().map(|d| d == der).unwrap_or(false))
+}
+
+/// Pruebas del endurecimiento de extensiones (hallazgos de revisión del PR de la
+/// validación X.509): viven acá porque ejercitan predicados privados. Pasan por el
+/// punto de entrada estable (`leaf_is_acceptable` / `ca_is_acceptable`), que no mira
+/// la firma, así que se puede mutar el cert sin volver a firmarlo.
+#[cfg(test)]
+mod fix_tests {
+    use super::*;
+    use crate::store::smime_key::parse_pkcs12;
+    use const_oid::db::rfc5280::ID_CE_KEY_USAGE;
+    use der::asn1::OctetString;
+
+    /// Dentro de la vigencia de los certs de prueba (2026-12-21 00:00 UTC).
+    const NOW: u64 = 1_797_811_200;
+    const PASSWORD: &[u8] = b"vasak-test";
+    const LEAF_P12: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/smime/trust/hoja-cadena.p12"
+    ));
+    const INTERMEDIATE: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/smime/trust/ca-intermedio.der"
+    ));
+
+    /// Basura que no decodifica como `KeyUsage` (no es un BIT STRING).
+    const GARBAGE: &[u8] = &[0xFF, 0x00, 0xAB, 0xCD];
+
+    fn good_leaf() -> Certificate {
+        let identity = parse_pkcs12(LEAF_P12, PASSWORD).expect("el .p12 de prueba parsea");
+        Certificate::from_der(&identity.certs[0]).expect("cert X.509")
+    }
+
+    fn good_ca() -> Certificate {
+        Certificate::from_der(INTERMEDIATE).expect("cert X.509")
+    }
+
+    fn extensions_mut(cert: &mut Certificate) -> &mut Vec<Extension> {
+        cert.tbs_certificate
+            .extensions
+            .as_mut()
+            .expect("el cert de prueba trae extensiones")
+    }
+
+    /// Reemplaza el valor de `keyUsage` por basura crítica (o la agrega si no había).
+    fn with_unreadable_critical_key_usage(mut cert: Certificate) -> Certificate {
+        let garbage = OctetString::new(GARBAGE).unwrap();
+        let exts = extensions_mut(&mut cert);
+        match exts.iter_mut().find(|e| e.extn_id == ID_CE_KEY_USAGE) {
+            Some(ext) => {
+                ext.critical = true;
+                ext.extn_value = garbage;
+            }
+            None => exts.push(Extension {
+                extn_id: ID_CE_KEY_USAGE,
+                critical: true,
+                extn_value: garbage,
+            }),
+        }
+        cert
+    }
+
+    /// Repite una extensión ya presente (la primera que haya), dejando dos con el mismo OID.
+    fn with_duplicated_extension(mut cert: Certificate) -> Certificate {
+        let exts = extensions_mut(&mut cert);
+        let copy = exts[0].clone();
+        exts.push(copy);
+        cert
+    }
+
+    #[test]
+    fn la_hoja_buena_es_aceptable_control_positivo() {
+        assert!(leaf_is_acceptable(&good_leaf(), NOW));
+    }
+
+    #[test]
+    fn la_ca_buena_es_aceptable_control_positivo() {
+        assert!(ca_is_acceptable(&good_ca(), NOW, 0));
+    }
+
+    #[test]
+    fn una_key_usage_critica_ilegible_en_la_hoja_no_se_perdona_como_ausente() {
+        // Antes: presente-ilegible colapsaba con ausente y `None => true` la perdonaba.
+        let leaf = with_unreadable_critical_key_usage(good_leaf());
+        assert!(!leaf_is_acceptable(&leaf, NOW));
+    }
+
+    #[test]
+    fn una_key_usage_critica_ilegible_en_la_ca_no_se_perdona_como_ausente() {
+        let ca = with_unreadable_critical_key_usage(good_ca());
+        assert!(!ca_is_acceptable(&ca, NOW, 0));
+    }
+
+    #[test]
+    fn un_oid_de_extension_duplicado_en_la_hoja_se_rechaza() {
+        // RFC 5280 §4.2: antes pasaba porque `find_extension` toma sólo la primera.
+        let leaf = with_duplicated_extension(good_leaf());
+        assert!(!leaf_is_acceptable(&leaf, NOW));
+    }
+
+    #[test]
+    fn un_oid_de_extension_duplicado_en_la_ca_se_rechaza() {
+        let ca = with_duplicated_extension(good_ca());
+        assert!(!ca_is_acceptable(&ca, NOW, 0));
+    }
 }
