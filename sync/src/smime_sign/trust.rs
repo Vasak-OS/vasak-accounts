@@ -61,22 +61,6 @@ const RSA_MIN_BITS: usize = 2048;
 /// Tope de profundidad de la cadena, para no recorrer sin fin un bag hostil.
 const MAX_CHAIN_DEPTH: usize = 8;
 
-/// Las extensiones **críticas** que esta etapa sabe **procesar** (no sólo reconocer):
-/// decodifica su valor y actúa sobre él. Toda crítica fuera de esta lista hace fallar
-/// cerrado, porque «entender» es procesar, no sólo conocer el nombre (RFC 5280 §4.2,
-/// «a critical extension that contains information that it cannot process»). Por eso
-/// NO están acá `authorityKeyIdentifier`/`subjectKeyIdentifier`: el encadenado es por
-/// igualdad del `Name` (subject == issuer), nunca por key-id, así que su valor no se
-/// procesa —y RFC 5280 §4.2.1.1/§4.2.1.2 exige que sean non-critical de todos modos,
-/// con lo que una AKI/SKI crítica ya es no-conformante—. Tampoco `nameConstraints` ni
-/// `policyConstraints`. (Una AKI/SKI **non-critical** no pasa por este filtro, intacta.)
-const UNDERSTOOD_CRITICAL: [ObjectIdentifier; 4] = [
-    ID_CE_BASIC_CONSTRAINTS,
-    ID_CE_KEY_USAGE,
-    ID_CE_EXT_KEY_USAGE,
-    ID_CE_SUBJECT_ALT_NAME,
-];
-
 /// Un ancla de confianza: un certificado que la persona u organización marcó como
 /// raíz S/MIME de confianza (almacén `smime_trust_anchors`, migración V22). La
 /// confianza SÓLO termina acá, nunca en un cert que vino en el mensaje.
@@ -302,8 +286,13 @@ fn eku_allows_email(eku: &ExtendedKeyUsage) -> bool {
         .any(|oid| *oid == ID_KP_EMAIL_PROTECTION || *oid == ANY_EXTENDED_KEY_USAGE)
 }
 
-/// Toda extensión marcada **crítica** tiene que ser una que esta etapa sepa procesar.
-/// Una crítica desconocida (p. ej. `nameConstraints`) hace fallar cerrado.
+/// Toda extensión marcada **crítica** tiene que ser una que esta etapa sepa
+/// **procesar** de verdad: reconocer el OID **y** poder decodificar su valor al tipo
+/// correspondiente. Reconocer el nombre no basta (RFC 5280 §4.2: hay que rechazar una
+/// crítica «that contains information that it cannot process»). Validar el valor acá,
+/// y no sólo el OID, cierra el hueco de una crítica **ilegible** en una posición que
+/// el predicado de rol no lee (p. ej. `basicConstraints` en la hoja, o `subjectAltName`
+/// en una CA): la crítica se evalúa igual, sea cual sea el rol del cert.
 fn critical_extensions_understood(cert: &Certificate) -> bool {
     let Some(extensions) = &cert.tbs_certificate.extensions else {
         return true;
@@ -311,7 +300,25 @@ fn critical_extensions_understood(cert: &Certificate) -> bool {
     extensions
         .iter()
         .filter(|ext| ext.critical)
-        .all(|ext| UNDERSTOOD_CRITICAL.contains(&ext.extn_id))
+        .all(critical_extension_is_processable)
+}
+
+/// ¿Esta extensión crítica es una que el motor sabe procesar **y** cuyo valor
+/// decodifica a su tipo? Los cuatro tipos que esta etapa procesa son `basicConstraints`,
+/// `keyUsage`, `extendedKeyUsage` y `subjectAltName`. Cualquier otro OID crítico
+/// —`nameConstraints`, `policyConstraints`, `authorityKeyIdentifier`/`subjectKeyIdentifier`
+/// (que el motor no procesa: encadena por igualdad del `Name`, nunca por key-id, y que
+/// RFC 5280 §4.2.1.1/§4.2.1.2 exige non-critical)—, o un valor que no decodifica, hace
+/// fallar cerrado.
+fn critical_extension_is_processable(ext: &Extension) -> bool {
+    let value = ext.extn_value.as_bytes();
+    match ext.extn_id {
+        ID_CE_BASIC_CONSTRAINTS => BasicConstraints::from_der(value).is_ok(),
+        ID_CE_KEY_USAGE => KeyUsage::from_der(value).is_ok(),
+        ID_CE_EXT_KEY_USAGE => ExtendedKeyUsage::from_der(value).is_ok(),
+        ID_CE_SUBJECT_ALT_NAME => SubjectAltName::from_der(value).is_ok(),
+        _ => false,
+    }
 }
 
 /// La clave pública del cert es sólida: RSA ≥ 2048 bits, o una curva que sepamos
@@ -471,7 +478,8 @@ mod fix_tests {
     use super::*;
     use crate::store::smime_key::parse_pkcs12;
     use const_oid::db::rfc5280::{
-        ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_KEY_USAGE, ID_CE_SUBJECT_KEY_IDENTIFIER,
+        ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_BASIC_CONSTRAINTS, ID_CE_KEY_USAGE,
+        ID_CE_SUBJECT_ALT_NAME, ID_CE_SUBJECT_KEY_IDENTIFIER,
     };
     use der::asn1::OctetString;
 
@@ -671,5 +679,63 @@ mod fix_tests {
     fn un_oid_de_extension_duplicado_en_la_ca_se_rechaza() {
         let ca = with_duplicated_extension(good_ca());
         assert!(!ca_is_acceptable(&ca, NOW, 0));
+    }
+
+    /// `BasicConstraints ::= SEQUENCE {}` (cA = FALSE por omisión), DER bien formado.
+    fn well_formed_basic_constraints() -> OctetString {
+        OctetString::new(vec![0x30, 0x00]).unwrap()
+    }
+
+    /// `SubjectAltName ::= SEQUENCE OF GeneralName` vacío, DER bien formado.
+    fn well_formed_subject_alt_name() -> OctetString {
+        OctetString::new(vec![0x30, 0x00]).unwrap()
+    }
+
+    #[test]
+    fn una_basic_constraints_critica_ilegible_en_la_hoja_se_rechaza() {
+        // El predicado de la hoja no lee basicConstraints: antes bastaba con que el OID
+        // estuviera en la lista de entendidas y la crítica ilegible se colaba.
+        let leaf = with_key_identifier(
+            good_leaf(),
+            ID_CE_BASIC_CONSTRAINTS,
+            OctetString::new(GARBAGE).unwrap(),
+            true,
+        );
+        assert!(!leaf_is_acceptable(&leaf, NOW));
+    }
+
+    #[test]
+    fn una_subject_alt_name_critica_ilegible_en_la_ca_se_rechaza() {
+        // El predicado de la CA no lee subjectAltName: mismo hueco que arriba.
+        let ca = with_key_identifier(
+            good_ca(),
+            ID_CE_SUBJECT_ALT_NAME,
+            OctetString::new(GARBAGE).unwrap(),
+            true,
+        );
+        assert!(!ca_is_acceptable(&ca, NOW, 0));
+    }
+
+    #[test]
+    fn una_basic_constraints_critica_bien_formada_en_la_hoja_sigue_aceptada() {
+        // Control: se rechaza por ilegible, no por crítica-presente.
+        let leaf = with_key_identifier(
+            good_leaf(),
+            ID_CE_BASIC_CONSTRAINTS,
+            well_formed_basic_constraints(),
+            true,
+        );
+        assert!(leaf_is_acceptable(&leaf, NOW));
+    }
+
+    #[test]
+    fn una_subject_alt_name_critica_bien_formada_en_la_ca_sigue_aceptada() {
+        let ca = with_key_identifier(
+            good_ca(),
+            ID_CE_SUBJECT_ALT_NAME,
+            well_formed_subject_alt_name(),
+            true,
+        );
+        assert!(ca_is_acceptable(&ca, NOW, 0));
     }
 }
