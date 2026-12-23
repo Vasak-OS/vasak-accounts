@@ -46,7 +46,7 @@ fn el_vencimiento_distingue_un_cert_vencido_de_uno_vigente() {
     let vigente = sign(RSA_P12, &draft(RSA_ADDRESS, "hola")).message;
     let vencido = signed_leaf_not_after(vencido.as_bytes()).unwrap();
     let vigente = signed_leaf_not_after(vigente.as_bytes()).unwrap();
-    assert!(vencido < 1_700_000_000, "el de 2020 ya venció: {vencido}");
+    assert!(vencido < 1_700_000_000, "el de 2020 ya venció");
     assert!(vigente > vencido);
 }
 

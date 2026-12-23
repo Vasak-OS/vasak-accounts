@@ -594,7 +594,7 @@ impl Store {
         let now = now_unix_seconds();
         let mut rows = statement.query([message_id]).map_err(classify)?;
         let message = if let Some(row) = rows.next().map_err(classify)? {
-            Some(message_full_from_row(&row, now)?)
+            Some(message_full_from_row(row, now)?)
         } else {
             None
         };
@@ -892,13 +892,15 @@ fn smime_from_row(
 }
 
 /// El reloj de ahora en segundos epoch UTC, para re-evaluar el veredicto S/MIME
-/// guardado al abrir un mensaje. Antes de 1970 (reloj hacia atrás): 0; desborde
-/// improbable: saturado. Fail-safe: un reloj raro nunca inventa un «válido».
+/// guardado al abrir un mensaje. Fail-safe ante un reloj roto: tanto el desborde
+/// como un reloj antes de 1970 saturan a `i64::MAX`, de modo que un «válido» con
+/// vencimiento se degrada en vez de servirse confiado; como la lectura no
+/// reescribe, al corregir el reloj vuelve el veredicto correcto.
 fn now_unix_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+        .unwrap_or(i64::MAX)
 }
 
 /// Arma el estado PGP de las tres columnas: `None` si no venía ni firmado ni
