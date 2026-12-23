@@ -124,7 +124,23 @@ pub(crate) fn is_trusted<'a>(
     // presupuesto de verificaciones de firma acotan la búsqueda ante un bag hostil.
     let mut chain: Vec<&'a Certificate> = vec![leaf];
     let mut budget = MAX_SIGNATURE_VERIFICATIONS;
-    find_trust_path(&mut chain, 0, embedded, anchors, now_unix, 0, &mut budget)
+    // Precomputar el DER del `subject` de cada embebido una sola vez (igual que
+    // `TrustAnchor::subject_der`): la búsqueda lo compara en cada nodo sin re-codificar.
+    // `None` si no codifica → ese cert nunca casa como emisor (se descarta, fail-safe).
+    let embedded_subjects: Vec<Option<Vec<u8>>> = embedded
+        .iter()
+        .map(|c| c.tbs_certificate.subject.to_der().ok())
+        .collect();
+    find_trust_path(
+        &mut chain,
+        0,
+        embedded,
+        &embedded_subjects,
+        anchors,
+        now_unix,
+        0,
+        &mut budget,
+    )
 }
 
 /// Búsqueda con backtracking de un camino de confianza desde el tope de `chain` hasta un
@@ -140,6 +156,7 @@ fn find_trust_path<'a>(
     chain: &mut Vec<&'a Certificate>,
     intermediates_below: usize,
     embedded: &'a [Certificate],
+    embedded_subjects: &[Option<Vec<u8>>],
     anchors: &[TrustAnchor],
     now_unix: u64,
     depth: usize,
@@ -178,7 +195,10 @@ fn find_trust_path<'a>(
     // los emisores embebidos que casan nombre+firma y son CA aceptable: si el primero no
     // lleva a un ancla, el backtracking reintenta con los demás (#196). El corte de ciclos
     // (`already_in_chain`) evita volver sobre un cert ya usado en este camino.
-    for parent in embedded.iter().filter(|p| subject_equals(p, &issuer_der)) {
+    for (parent, parent_subject) in embedded.iter().zip(embedded_subjects) {
+        if parent_subject.as_deref() != Some(issuer_der.as_slice()) {
+            continue;
+        }
         if already_in_chain(chain.as_slice(), parent) {
             continue;
         }
@@ -205,6 +225,7 @@ fn find_trust_path<'a>(
             chain,
             next_below,
             embedded,
+            embedded_subjects,
             anchors,
             now_unix,
             depth + 1,
@@ -516,17 +537,6 @@ fn find_extension(cert: &Certificate, oid: ObjectIdentifier) -> Option<&Extensio
         .as_ref()?
         .iter()
         .find(|ext| ext.extn_id == oid)
-}
-
-/// ¿El `subject` de `cert` (en DER) es igual a este `issuer` (en DER)? El encadenado
-/// de nombres es por igualdad del DER del `Name` (RFC 5280). Diferencias de
-/// codificación rompen la cadena (falla cerrado), que es lo preferible.
-fn subject_equals(cert: &Certificate, issuer_der: &[u8]) -> bool {
-    cert.tbs_certificate
-        .subject
-        .to_der()
-        .map(|der| der == issuer_der)
-        .unwrap_or(false)
 }
 
 /// ¿Este cert ya está en la cadena? Corta ciclos (pares que se emiten mutuamente, o
