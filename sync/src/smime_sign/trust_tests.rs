@@ -702,3 +702,22 @@ fn un_bag_hostil_de_emisores_del_mismo_subject_no_cuelga_y_no_cierra() {
         started.elapsed()
     );
 }
+
+#[test]
+fn un_intermedio_aceptable_que_no_llega_a_un_ancla_no_tapa_al_que_si() {
+    // #196: el primer candidato (mismo subject y clave que el bueno) es CA aceptable y
+    // firma la hoja, pero su emisor no está anclado: recursa y muere. Hay que retroceder
+    // y cerrar por el intermedio bueno (ejercita el retroceso tras la recursión).
+    let leaf = chain_of(fixture!("hoja-cadena.p12")).0;
+    let dead_end = Certificate::from_der(fixture!("int-rollover-unanchored.der")).unwrap();
+    let good = Certificate::from_der(fixture!("ca-intermedio.der")).unwrap();
+    // El dead-end va primero en `embedded`.
+    assert!(is_trusted(
+        &leaf,
+        &[dead_end.clone(), good],
+        &anchors(&[CA]),
+        NOW
+    ));
+    // Control: sólo el dead-end no cierra.
+    assert!(!is_trusted(&leaf, &[dead_end], &anchors(&[CA]), NOW));
+}

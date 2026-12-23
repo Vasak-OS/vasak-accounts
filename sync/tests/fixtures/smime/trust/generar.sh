@@ -241,6 +241,14 @@ issue intrb "$IDN" ca "$CA0_EXT" sha256 20200101000000Z 20210101000000Z; der int
 key hrb; issue hrb "Bajo rollover de intermedio" intrb "$LEAF_EXT"
 p12 hrb; mv "$OUT/hrb.p12" "$OUT/hoja-rollover-intermedio.p12"   # sólo la hoja
 
+# ── #196 (backtracking tras recursión): un intermedio aceptable que muere ──
+# Mismo subject y MISMA clave que `int` (ca-intermedio), pero emitido por una raíz NO
+# anclada: es CA aceptable y firma la hoja, pero su cadena no llega a un ancla.
+cp int.key intdead.key
+key uanchor; selfca uanchor "VasakOS Test Unanchored Root" "critical,CA:TRUE" "critical,keyCertSign"
+issue intdead "VasakOS Test SMIME Intermediate" uanchor "$CA0_EXT"
+der intdead int-rollover-unanchored
+
 # ── #196 (cota de DoS): bag hostil de certs self-signed con el mismo subject y clave ──
 # 8 certs DISTINTOS (otro número de serie) que se firman válidamente entre sí: el motor
 # ramifica en cada nivel (8! caminos sin el presupuesto), y como el subject no está anclado
