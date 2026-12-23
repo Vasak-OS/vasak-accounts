@@ -53,6 +53,23 @@ p12() {
 }
 der() { openssl x509 -in "$1.pem" -outform DER -out "$OUT/$2.der"; }
 
+# leafsan <nombre> <CN> <emisor> <sanspec>: hoja de correo (emailProtection +
+# digitalSignature) con un subjectAltName a medida (p. ej. "email:x@a.test" o "DNS:a.test").
+leafsan() {
+  issue "$1" "$2" "$3" \
+    "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=emailProtection\nsubjectAltName=$4"
+}
+
+# ncroot <nombre> <CN> <salida.der> <nameConstraints>: una raíz CA con una extensión
+# nameConstraints a medida (selfca no admite una ext extra), y su .der público.
+ncroot() {
+  openssl req -x509 -new -key "$1.key" -out "$1.pem" -subj "/CN=$2" -sha256 \
+    -not_before "$GOOD_FROM" -not_after "$GOOD_TO" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
+    -addext "nameConstraints=$4"
+  der "$1" "$3"
+}
+
 # ── La PKI buena: raíz → intermedio (pathlen 0) → hoja ─────────────────
 key ca;  selfca ca "VasakOS Test SMIME Root" "critical,CA:TRUE" "critical,keyCertSign,cRLSign"
 der ca ca
@@ -264,6 +281,57 @@ done
 cp hostile8.pem hostile.pem
 key hh; issue hh "Bajo bag hostil" hostile "$LEAF_EXT"
 p12 hh; mv "$OUT/hh.p12" "$OUT/hoja-bag-hostil.p12"
+
+# ── #194: Name Constraints (RFC 5280 §4.2.1.10) ────────────────────────
+# Las dos formas que el motor procesa (rfc822Name, dNSName) con casos que ANTES caían
+# cerrado por «crítica no entendida» y ahora deben aceptarse si están dentro del espacio
+# permitido, más los que deben rechazarse (fuera de permitido / dentro de excluido), y una
+# forma no soportada (iPAddress) que sigue fallando cerrado.
+
+# rfc822 permitido, forma host: raíz acotada a `vasak.test`. La hoja confiable@vasak.test
+# cae dentro → acepta (antes caía cerrado). Otra hoja eve@otro.test cae fuera → rechaza.
+key ncph; ncroot ncph "VasakOS Test Root NC email host" ca-nc-permit-email-host \
+  "critical,permitted;email:vasak.test"
+key hnph; issue hnph "Bajo NC email host" ncph "$LEAF_EXT"
+p12 hnph; mv "$OUT/hnph.p12" "$OUT/hoja-nc-permit-email-host.p12"
+key hnphf; leafsan hnphf "Fuera de NC email host" ncph "email:eve@otro.test"
+p12 hnphf; mv "$OUT/hnphf.p12" "$OUT/hoja-nc-fuera-de-permitido.p12"
+
+# Una raíz buena propia para los casos con INTERMEDIO acotado (así son autocontenidos:
+# anclan en su propia raíz, no en la PKI compartida).
+key ncbase; selfca ncbase "VasakOS Test Root NC base" "critical,CA:TRUE" "critical,keyCertSign"
+der ncbase ca-nc-base
+
+# rfc822 permitido, forma subdominio (.vasak.test) en un INTERMEDIO bajo la raíz NC base.
+# user@mail.vasak.test es subdominio estricto → dentro → acepta.
+key ncps; issue ncps "VasakOS Test NC email subdominio" ncbase \
+  "$CA_EXT\nnameConstraints=critical,permitted;email:.vasak.test"
+key hncps; leafsan hncps "Bajo NC email subdominio" ncps "email:user@mail.vasak.test"
+p12 hncps ncps; mv "$OUT/hncps.p12" "$OUT/hoja-nc-permit-email-subdominio.p12"
+
+# rfc822 excluido (forma host) en un intermedio: confiable@vasak.test cae DENTRO del
+# excluido → rechaza; permitido@otra.test cae fuera del excluido → acepta (control).
+key ncx; issue ncx "VasakOS Test NC email excluido" ncbase \
+  "$CA_EXT\nnameConstraints=critical,excluded;email:vasak.test"
+key hncx; issue hncx "Bajo NC excluido dentro" ncx "$LEAF_EXT"
+p12 hncx ncx; mv "$OUT/hncx.p12" "$OUT/hoja-nc-excluido-dentro.p12"
+key hncxo; leafsan hncxo "Bajo NC excluido fuera" ncx "email:permitido@otra.test"
+p12 hncxo ncx; mv "$OUT/hncxo.p12" "$OUT/hoja-nc-excluido-fuera.p12"
+
+# dNSName permitido: raíz acotada a `vasak.test`. Hoja con SAN DNS:host.vasak.test (sin
+# correo: el binding del From no entra acá) cae dentro → acepta; DNS:host.otro.test → fuera.
+key ncpd; ncroot ncpd "VasakOS Test Root NC dns" ca-nc-permit-dns \
+  "critical,permitted;DNS:vasak.test"
+key hncpd; leafsan hncpd "Bajo NC dns dentro" ncpd "DNS:host.vasak.test"
+p12 hncpd; mv "$OUT/hncpd.p12" "$OUT/hoja-nc-dns-dentro.p12"
+key hncpdf; leafsan hncpdf "Bajo NC dns fuera" ncpd "DNS:host.otro.test"
+p12 hncpdf; mv "$OUT/hncpdf.p12" "$OUT/hoja-nc-dns-fuera.p12"
+
+# Forma NO soportada (iPAddress): el motor no la sabe casar → falla cerrado, nunca acepta.
+key ncip; ncroot ncip "VasakOS Test Root NC ip" ca-nc-ip \
+  "critical,permitted;IP:10.0.0.0/255.0.0.0"
+key hncip; issue hncip "Bajo NC ip" ncip "$LEAF_EXT"
+p12 hncip; mv "$OUT/hncip.p12" "$OUT/hoja-nc-ip-no-soportada.p12"
 
 # ── sign-then-encrypt: firmado por la hoja buena y cifrado a ../cert.pem ─
 printf 'Content-Type: text/plain; charset=utf-8\r\n\r\nmensaje secreto firmado con cadena\r\n' > body.txt
