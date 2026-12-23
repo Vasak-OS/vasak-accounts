@@ -1250,9 +1250,7 @@ impl<K: KeySource> StoreManager<K> {
         }
         let fingerprint = fingerprint.to_string();
         self.with_store(account_id, move |store| {
-            store
-                .remove_smime_trust_anchor(&fingerprint)
-                .map_err(classify)
+            store.remove_smime_trust_anchor(&fingerprint)
         })
         .await
     }

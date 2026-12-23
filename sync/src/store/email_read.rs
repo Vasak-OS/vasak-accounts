@@ -579,7 +579,8 @@ impl Store {
                         b.text_body, b.html_body, b.truncated,
                         b.smime_status, b.smime_signer, b.smime_encrypted,
                         b.pgp_status, b.pgp_signer, b.pgp_encrypted,
-                        b.auth_spf, b.auth_dkim, b.auth_dmarc, b.auth_authserv_id
+                        b.auth_spf, b.auth_dkim, b.auth_dmarc, b.auth_authserv_id,
+                        b.smime_not_after
                  FROM messages m
                  JOIN mailboxes mb ON m.mailbox_id = mb.id
                  LEFT JOIN message_bodies b ON m.id = b.message_id
@@ -587,9 +588,13 @@ impl Store {
             )
             .map_err(classify)?;
 
+        // El reloj de ahora, para re-evaluar el veredicto S/MIME guardado al abrir
+        // (`vasak-accounts#197`): un «válido» con el cert ya vencido se sirve
+        // degradado (ver [`smime_from_row`]).
+        let now = now_unix_seconds();
         let mut rows = statement.query([message_id]).map_err(classify)?;
         let message = if let Some(row) = rows.next().map_err(classify)? {
-            Some(message_full_from_row(&row)?)
+            Some(message_full_from_row(row, now)?)
         } else {
             None
         };
@@ -771,7 +776,7 @@ fn message_from_row(row: &Row) -> Result<MessageSummary, StoreError> {
     })
 }
 
-fn message_full_from_row(row: &Row) -> Result<MessageFull, StoreError> {
+fn message_full_from_row(row: &Row, now: i64) -> Result<MessageFull, StoreError> {
     Ok(MessageFull {
         id: row.get(0).map_err(classify)?,
         mailbox_id: row.get(1).map_err(classify)?,
@@ -799,6 +804,8 @@ fn message_full_from_row(row: &Row) -> Result<MessageFull, StoreError> {
             row.get::<_, Option<i64>>(22).map_err(classify)?,
             row.get::<_, Option<String>>(23).map_err(classify)?,
             row.get::<_, Option<i64>>(24).map_err(classify)?,
+            row.get::<_, Option<i64>>(32).map_err(classify)?,
+            now,
         ),
         pgp: pgp_from_row(
             row.get::<_, Option<i64>>(25).map_err(classify)?,
@@ -844,27 +851,56 @@ fn auth_from_row(
     })
 }
 
-/// Arma el estado S/MIME de las dos columnas: `None` si no venía firmado.
+/// Arma el estado S/MIME de las columnas guardadas: `None` si no venía firmado.
+///
+/// **Re-evalúa al abrir** (`vasak-accounts#197`): un veredicto «válido» (estado 1)
+/// cuyo cert de la hoja ya venció —`now > not_after`, estricto para calzar el
+/// `not_before <= now <= not_after` del motor (#100)— se sirve degradado a «firmado,
+/// no verificado» (estado 0), sin prometer una confianza que el cert ya no sostiene
+/// (decisión #2). Sin `not_after` (fila anterior a la V23, o veredicto que no es
+/// «válido») no se degrada: era honesto al momento del sync, no es forjable, y
+/// recomputar la cadena necesitaría el crudo firmado que no se guarda. Es una
+/// lectura pura (conexión de sólo lectura): no reescribe la columna, sólo ajusta lo
+/// que se sirve.
 fn smime_from_row(
     status: Option<i64>,
     signer: Option<String>,
     encrypted: Option<i64>,
+    not_after: Option<i64>,
+    now: i64,
 ) -> Option<crate::smime_sign::SmimeStatus> {
     // `None` sólo si no venía ni firmado ni cifrado.
     if status.is_none() && encrypted.is_none() {
         return None;
     }
+    let status = match status {
+        Some(1) if not_after.is_some_and(|na| now > na) => Some(0),
+        other => other,
+    };
     let encryption = encrypted.map(|e| match e {
         1 => crate::smime_sign::Encryption::Opened,
         _ => crate::smime_sign::Encryption::Unavailable,
     });
     Some(crate::smime_sign::SmimeStatus {
         valid: status == Some(1),
-        // El firmante va tanto en «firmado, no verificado» (estado 0) como en el
-        // futuro «válido» (estado 1): sólo se guardó cuando la firma ligó el From.
+        // El firmante va tanto en «firmado, no verificado» (estado 0) como en
+        // «válido» (estado 1): sólo se guardó cuando la firma ligó el From, y se
+        // conserva aunque el vencimiento degrade el estado a 0.
         signer,
         encryption,
     })
+}
+
+/// El reloj de ahora en segundos epoch UTC, para re-evaluar el veredicto S/MIME
+/// guardado al abrir un mensaje. Fail-safe ante un reloj roto: tanto el desborde
+/// como un reloj antes de 1970 saturan a `i64::MAX`, de modo que un «válido» con
+/// vencimiento se degrada en vez de servirse confiado; como la lectura no
+/// reescribe, al corregir el reloj vuelve el veredicto correcto.
+fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(i64::MAX)
 }
 
 /// Arma el estado PGP de las tres columnas: `None` si no venía ni firmado ni
@@ -1138,6 +1174,7 @@ mod tests {
                     truncated: false,
                     smime_status: None,
                     smime_signer: None,
+                    smime_not_after: None,
                     smime_encrypted: None,
                     pgp_status: None,
                     pgp_signer: None,
@@ -1225,6 +1262,7 @@ mod tests {
                 truncated: false,
                 smime_status: None,
                 smime_signer: None,
+                smime_not_after: None,
                 smime_encrypted: None,
                 pgp_status: None,
                 pgp_signer: None,
@@ -1391,6 +1429,7 @@ mod tests {
                     truncated: false,
                     smime_status: None,
                     smime_signer: None,
+                    smime_not_after: None,
                     smime_encrypted: None,
                     pgp_status: status,
                     pgp_signer: signer.map(String::from),
@@ -1702,6 +1741,7 @@ mod tests {
                     truncated: false,
                     smime_status: None,
                     smime_signer: None,
+                    smime_not_after: None,
                     smime_encrypted: None,
                     pgp_status: None,
                     pgp_signer: None,
@@ -2091,6 +2131,7 @@ mod tests {
                 truncated: false,
                 smime_status: None,
                 smime_signer: None,
+                smime_not_after: None,
                 smime_encrypted: None,
                 pgp_status: None,
                 pgp_signer: None,
@@ -2400,5 +2441,50 @@ mod tests {
         let text = super::to_capped_json(&message, super::MAX_MESSAGE_BYTES).unwrap();
         let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(wire["authentication"], serde_json::json!({"spf": "pass"}));
+    }
+
+    // ---- Re-evaluación S/MIME al abrir (vasak-accounts#197) ----
+
+    #[test]
+    fn un_veredicto_valido_con_el_cert_vencido_se_sirve_como_no_verificado() {
+        let smime =
+            super::smime_from_row(Some(1), Some("ana@x.com".into()), Some(1), Some(100), 101)
+                .unwrap();
+        assert!(!smime.valid);
+        assert_eq!(
+            smime.signer.as_deref(),
+            Some("ana@x.com"),
+            "el firmante se conserva"
+        );
+        assert!(smime.encryption.is_some(), "el cifrado se conserva");
+    }
+
+    #[test]
+    fn un_veredicto_valido_con_el_cert_vigente_sigue_valido() {
+        let smime =
+            super::smime_from_row(Some(1), Some("ana@x.com".into()), None, Some(200), 100).unwrap();
+        assert!(smime.valid);
+    }
+
+    #[test]
+    fn en_el_instante_exacto_del_vencimiento_el_cert_todavia_vale() {
+        // `not_before <= now <= not_after` del motor (#100): el borde es vigente.
+        let smime = super::smime_from_row(Some(1), None, None, Some(100), 100).unwrap();
+        assert!(smime.valid);
+        let smime = super::smime_from_row(Some(1), None, None, Some(100), 101).unwrap();
+        assert!(!smime.valid);
+    }
+
+    #[test]
+    fn sin_vencimiento_guardado_un_veredicto_valido_no_se_degrada() {
+        let smime = super::smime_from_row(Some(1), None, None, None, i64::MAX).unwrap();
+        assert!(smime.valid);
+    }
+
+    #[test]
+    fn el_vencimiento_nunca_sube_un_veredicto_no_valido() {
+        let smime = super::smime_from_row(Some(0), None, None, Some(i64::MAX), 0).unwrap();
+        assert!(!smime.valid);
+        assert!(super::smime_from_row(None, None, None, Some(i64::MAX), 0).is_none());
     }
 }

@@ -117,6 +117,12 @@ pub struct MessageBodyRow {
     pub smime_status: Option<i64>,
     /// El correo del firmante cuando la firma ligó el From.
     pub smime_signer: Option<String>,
+    /// El vencimiento (`not_after`, segundos epoch UTC) del cert de la hoja del
+    /// firmante **cuando el veredicto quedó «válido»** (`smime_status == Some(1)`);
+    /// `None` en cualquier otro estado. `get_message` lo usa para re-evaluar al
+    /// abrir (`vasak-accounts#197`): un «válido» con `now > smime_not_after` se
+    /// sirve como «firmado, no verificado». Ver migración V23.
+    pub smime_not_after: Option<i64>,
     /// Estado de cifrado: `None` no cifrado, `Some(1)` cifrado y abierto (el
     /// cuerpo guardado es el descifrado), `Some(2)` cifrado, no se pudo abrir.
     pub smime_encrypted: Option<i64>,
@@ -222,14 +228,16 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
             "INSERT INTO message_bodies
                  (message_id, text_body, html_body, truncated, smime_status, smime_signer,
                   smime_encrypted, pgp_status, pgp_signer, pgp_encrypted,
-                  auth_spf, auth_dkim, auth_dmarc, auth_authserv_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                  auth_spf, auth_dkim, auth_dmarc, auth_authserv_id, updated_at,
+                  smime_not_after)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT (message_id) DO UPDATE SET
                      text_body = excluded.text_body,
                      html_body = excluded.html_body,
                      truncated = excluded.truncated,
                      smime_status = excluded.smime_status,
                      smime_signer = excluded.smime_signer,
+                     smime_not_after = excluded.smime_not_after,
                      smime_encrypted = excluded.smime_encrypted,
                      pgp_status = excluded.pgp_status,
                      pgp_signer = excluded.pgp_signer,
@@ -255,6 +263,7 @@ fn write_body(transaction: &Transaction, body: MessageBodyRow) -> Result<(), Sto
                 body.auth_dmarc,
                 body.auth_authserv_id,
                 now(),
+                body.smime_not_after,
             ],
         )
         .map_err(classify)?;
@@ -1087,6 +1096,7 @@ mod tests {
                 truncated: false,
                 smime_status: None,
                 smime_signer: None,
+                smime_not_after: None,
                 smime_encrypted: None,
                 pgp_status: None,
                 pgp_signer: None,
@@ -1232,6 +1242,7 @@ mod tests {
                 truncated: false,
                 smime_status: None,
                 smime_signer: None,
+                smime_not_after: None,
                 smime_encrypted: None,
                 pgp_status: None,
                 pgp_signer: None,
@@ -1457,6 +1468,7 @@ mod tests {
                 truncated: false,
                 smime_status: None,
                 smime_signer: None,
+                smime_not_after: None,
                 smime_encrypted: None,
                 pgp_status: None,
                 pgp_signer: None,
@@ -1633,6 +1645,7 @@ mod tests {
                 truncated: false,
                 smime_status: None,
                 smime_signer: None,
+                smime_not_after: None,
                 smime_encrypted: None,
                 pgp_status: None,
                 pgp_signer: None,
@@ -1671,6 +1684,7 @@ mod tests {
                     truncated: false,
                     smime_status: None,
                     smime_signer: None,
+                    smime_not_after: None,
                     smime_encrypted: None,
                     pgp_status: None,
                     pgp_signer: None,

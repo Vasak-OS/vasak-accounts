@@ -27,7 +27,8 @@ use der::{Decode, Encode};
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
-use super::{classify, Store, StoreError};
+use super::lifecycle::EMAIL_AREA;
+use super::{bump_generation, classify, Store, StoreError};
 
 /// Lo que se muestra de una ancla, sin tocar nada sensible (todo es público):
 /// la huella SHA-256 del DER en hexadecimal, el `Subject` legible (RFC 4514, o
@@ -74,6 +75,15 @@ impl Store {
         let fingerprint = hex_lower(&Sha256::digest(cert_der));
         let added_at = now_epoch_seconds();
 
+        // Agregar un ancla **no** invalida los veredictos guardados: la confianza es
+        // monótona en el conjunto de anclas (A–D de #100 no dependen de las *otras*
+        // anclas), así que un `smime_status = 1` ya guardado sigue siendo cierto —el
+        // ancla que lo cerró sigue estando—. Y como el crudo firmado no se persiste,
+        // tampoco se puede subir `0 → 1` acá un mensaje que *ahora* cerraría contra la
+        // ancla nueva: eso queda para un re-fetch del cuerpo. Degradar al agregar sólo
+        // produciría falsos negativos permanentes (el sync de rutina no recomputa
+        // cuerpos ya guardados). Por eso agregar sólo inserta; invalidar es cosa de
+        // quitar (ver [`Self::remove_smime_trust_anchor`]).
         let changed = self
             .connection
             .execute(
@@ -89,11 +99,46 @@ impl Store {
 
     /// Borra la ancla de una huella. `true` si borró una fila, `false` si no
     /// había ninguna con esa huella.
-    pub fn remove_smime_trust_anchor(&mut self, fingerprint: &str) -> rusqlite::Result<bool> {
-        let changed = self.connection.execute(
-            "DELETE FROM smime_trust_anchors WHERE fingerprint = ?1",
-            rusqlite::params![fingerprint],
-        )?;
+    ///
+    /// Quitar un ancla puede sacar la que hacía cerrar la cadena de una firma, así
+    /// que **invalida** los veredictos de confianza guardados: en la **misma
+    /// transacción** que el `DELETE`, todo `smime_status = 1` («válido») se baja a
+    /// `0` («firmado, no verificado») —el firmante y el cifrado se conservan—. Es
+    /// **fail-safe**: sólo degrada, nunca sube a «válido» (no está el crudo firmado
+    /// para rehacer la cadena acá, y el sync de rutina no recomputa cuerpos ya
+    /// guardados). La invalidación es a propósito **sobre-amplia** —degrada *todos*
+    /// los `1`, no sólo los que colgaban del ancla quitada— porque no se guarda de
+    /// qué ancla dependía cada veredicto: sólo produce falsos negativos, nunca un
+    /// «válido» rancio (decisión #2). Si degradó alguna fila, sube la generación
+    /// del área de correo y lo anota para que salga un `Changed` y la ventana
+    /// refresque.
+    pub fn remove_smime_trust_anchor(&mut self, fingerprint: &str) -> Result<bool, StoreError> {
+        let transaction = self.connection.transaction().map_err(classify)?;
+        let changed = transaction
+            .execute(
+                "DELETE FROM smime_trust_anchors WHERE fingerprint = ?1",
+                rusqlite::params![fingerprint],
+            )
+            .map_err(classify)?;
+        let generation = if changed > 0 {
+            let invalidated = transaction
+                .execute(
+                    "UPDATE message_bodies SET smime_status = 0 WHERE smime_status = 1",
+                    [],
+                )
+                .map_err(classify)?;
+            if invalidated > 0 {
+                Some(bump_generation(&transaction, EMAIL_AREA)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        transaction.commit().map_err(classify)?;
+        if let Some(generation) = generation {
+            self.note_change(EMAIL_AREA, generation);
+        }
         Ok(changed > 0)
     }
 
@@ -289,5 +334,230 @@ mod tests {
         assert_eq!(verdict(&store), Verification::SignedTrusted(from.into()));
         store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap();
         assert_eq!(verdict(&store), Verification::SignedUntrusted(from.into()));
+    }
+
+    // ---- Invalidación de veredictos al quitar un ancla (vasak-accounts#197) ----
+
+    use super::super::email::{MailboxListing, MailboxRole, MessageBodyRow, MessageOp, MessageRow};
+
+    /// Siembra un mensaje con un cuerpo de veredicto S/MIME dado y devuelve su id.
+    /// Vacía los cambios anotados por la siembra, para que las pruebas midan sólo lo
+    /// que hace el ancla.
+    fn seed_body(
+        store: &mut Store,
+        uid: u64,
+        smime_status: Option<i64>,
+        smime_not_after: Option<i64>,
+    ) -> i64 {
+        store
+            .upsert_mailboxes(&[MailboxListing {
+                name: "INBOX".into(),
+                display_name: "Bandeja".into(),
+                role: MailboxRole::Inbox,
+            }])
+            .unwrap();
+        let mailbox_id = store.mailboxes().unwrap()[0].id;
+        store
+            .apply_messages(
+                vec![MessageOp::Upsert(Box::new(MessageRow {
+                    mailbox_id,
+                    uid,
+                    message_id: Some(format!("<m{uid}@x>")),
+                    from_addr: "ana@x.com".into(),
+                    to_addrs: "yo@x.com".into(),
+                    cc_addrs: "".into(),
+                    bcc_addrs: "".into(),
+                    reply_to: None,
+                    subject: "firmado".into(),
+                    date_ts: 1000,
+                    sort_key: 1000,
+                    flags_seen: false,
+                    flags_answered: false,
+                    flags_flagged: false,
+                    flags_draft: false,
+                    flags_deleted: false,
+                    has_attachments: false,
+                    size: 100,
+                }))],
+                mailbox_id,
+            )
+            .unwrap();
+        let message_id = store
+            .connection
+            .query_row(
+                "SELECT id FROM messages WHERE mailbox_id = ?1 AND uid = ?2",
+                rusqlite::params![mailbox_id, uid as i64],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        store
+            .upsert_message_body(MessageBodyRow {
+                message_id,
+                text_body: Some("cuerpo".into()),
+                html_body: None,
+                truncated: false,
+                smime_status,
+                smime_signer: Some("ana@x.com".into()),
+                smime_not_after,
+                smime_encrypted: Some(1),
+                pgp_status: None,
+                pgp_signer: None,
+                pgp_encrypted: None,
+                auth_spf: None,
+                auth_dkim: None,
+                auth_dmarc: None,
+                auth_authserv_id: None,
+            })
+            .unwrap();
+        store.take_changes();
+        message_id
+    }
+
+    fn raw_status(store: &Store, message_id: i64) -> Option<i64> {
+        store
+            .connection
+            .query_row(
+                "SELECT smime_status FROM message_bodies WHERE message_id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn quitar_un_ancla_degrada_el_veredicto_valido_y_conserva_firmante_y_cifrado() {
+        let temp = TempDir::new("anclas-quitar-degrada");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, Some(1), None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        store.take_changes();
+
+        let before = store.get_message(id).unwrap().unwrap().smime.unwrap();
+        assert!(before.valid, "de partida está válido");
+
+        assert!(store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap());
+
+        assert_eq!(raw_status(&store, id), Some(0));
+        let after = store.get_message(id).unwrap().unwrap().smime.unwrap();
+        assert!(!after.valid, "sin el ancla ya no es válido");
+        assert_eq!(after.signer.as_deref(), Some("ana@x.com"));
+        assert!(after.encryption.is_some(), "el cifrado se conserva");
+    }
+
+    #[test]
+    fn quitar_un_ancla_que_degrada_anuncia_un_cambio_del_area_de_correo() {
+        let temp = TempDir::new("anclas-quitar-cambio");
+        let mut store = open_store(&temp);
+        seed_body(&mut store, 1, Some(1), None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        store.take_changes();
+        let before = super::super::read_generation(&store.connection, EMAIL_AREA).unwrap();
+
+        store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap();
+
+        let changes = store.take_changes();
+        assert_eq!(changes.len(), 1, "dio {changes:?}");
+        assert_eq!(changes[0].0, EMAIL_AREA);
+        assert!(changes[0].1 > before, "la generación tiene que subir");
+    }
+
+    #[test]
+    fn quitar_una_huella_inexistente_no_degrada_ni_anuncia_nada() {
+        let temp = TempDir::new("anclas-quitar-inexistente");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, Some(1), None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        store.take_changes();
+
+        assert!(!store.remove_smime_trust_anchor("no-es-una-huella").unwrap());
+
+        assert_eq!(raw_status(&store, id), Some(1));
+        assert!(store.take_changes().is_empty());
+    }
+
+    #[test]
+    fn quitar_un_ancla_sin_veredictos_validos_guardados_no_anuncia_nada() {
+        let temp = TempDir::new("anclas-quitar-sin-validos");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, Some(0), None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        store.take_changes();
+
+        assert!(store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap());
+
+        assert_eq!(raw_status(&store, id), Some(0));
+        assert!(store.take_changes().is_empty());
+    }
+
+    #[test]
+    fn agregar_un_ancla_no_degrada_el_veredicto_ni_anuncia_cambios() {
+        let temp = TempDir::new("anclas-agregar-no-invalida");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, Some(1), None);
+
+        assert!(store.add_smime_trust_anchor(CA).unwrap());
+
+        assert_eq!(raw_status(&store, id), Some(1));
+        assert!(store.get_message(id).unwrap().unwrap().smime.unwrap().valid);
+        assert!(store.take_changes().is_empty());
+    }
+
+    // ---- Re-evaluación al abrir por vencimiento (vasak-accounts#197) ----
+
+    #[test]
+    fn abrir_un_mensaje_valido_con_el_cert_vencido_lo_sirve_como_no_verificado() {
+        let temp = TempDir::new("anclas-vencido-al-abrir");
+        let mut store = open_store(&temp);
+        // 1_000_000_000 = 2001: siempre vencido frente al reloj real.
+        let id = seed_body(&mut store, 1, Some(1), Some(1_000_000_000));
+
+        let smime = store.get_message(id).unwrap().unwrap().smime.unwrap();
+
+        assert!(!smime.valid);
+        assert_eq!(smime.signer.as_deref(), Some("ana@x.com"));
+        // Es una lectura: lo guardado no se toca.
+        assert_eq!(raw_status(&store, id), Some(1));
+    }
+
+    #[test]
+    fn abrir_un_mensaje_valido_con_el_cert_vigente_lo_sigue_sirviendo_como_valido() {
+        let temp = TempDir::new("anclas-vigente-al-abrir");
+        let mut store = open_store(&temp);
+        // 4_102_444_800 = 2100: nunca vencido frente al reloj real.
+        let id = seed_body(&mut store, 1, Some(1), Some(4_102_444_800));
+
+        let smime = store.get_message(id).unwrap().unwrap().smime.unwrap();
+
+        assert!(smime.valid);
+        assert_eq!(smime.signer.as_deref(), Some("ana@x.com"));
+    }
+
+    #[test]
+    fn el_vencimiento_guardado_se_persiste_y_sin_vencimiento_no_se_degrada() {
+        let temp = TempDir::new("anclas-vencimiento-persiste");
+        let mut store = open_store(&temp);
+        let con = seed_body(&mut store, 1, Some(1), Some(4_102_444_800));
+        let sin = seed_body(&mut store, 2, Some(1), None);
+        let leer = |store: &Store, id: i64| -> Option<i64> {
+            store
+                .connection
+                .query_row(
+                    "SELECT smime_not_after FROM message_bodies WHERE message_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(leer(&store, con), Some(4_102_444_800));
+        assert_eq!(leer(&store, sin), None);
+        assert!(
+            store
+                .get_message(sin)
+                .unwrap()
+                .unwrap()
+                .smime
+                .unwrap()
+                .valid
+        );
     }
 }

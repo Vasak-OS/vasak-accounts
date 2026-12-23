@@ -478,6 +478,73 @@ pub fn detached_signed_content(raw: &[u8]) -> Option<Vec<u8>> {
     Some(strip_one_trailing_crlf(from_latin1(parts[0])))
 }
 
+/// El `not_after` (vencimiento, segundos epoch UTC) del certificado de la **hoja**
+/// del firmante de un mensaje S/MIME firmado, o `None` si el mensaje no trae una
+/// firma S/MIME legible con su cert. Se guarda junto al veredicto «válido»
+/// (`smime_status = 1`) para **re-evaluar al abrir**: un «válido» cuyo cert ya
+/// venció deja de serlo —el motor de confianza (#100) exige vigencia en `now`, así
+/// que servir «válido» sobre un cert vencido prometería una confianza que ya no se
+/// tiene (decisión #2; `vasak-accounts#197`)—. Es el `not_after` de la **hoja**: en
+/// una PKI conforme un emisor no firma una hoja que lo sobreviva, así que la hoja
+/// es el mínimo de la cadena validada. No verifica nada —sólo lee el metadato del
+/// cert que `verify_signed_data` ya habría elegido por el `sid`—; el llamante lo
+/// invoca sólo cuando el veredicto ya cerró en `SignedTrusted`.
+pub fn signed_leaf_not_after(raw: &[u8]) -> Option<i64> {
+    let sd = signed_data_of(raw)?;
+    let signer_info = sd.signer_infos.0.iter().next()?;
+    let cert = signer_certificate(&sd, &signer_info.sid)?;
+    i64::try_from(
+        cert.tbs_certificate
+            .validity
+            .not_after
+            .to_unix_duration()
+            .as_secs(),
+    )
+    .ok()
+}
+
+/// El `SignedData` de un mensaje S/MIME firmado —detached `multipart/signed` u
+/// opaque `pkcs7-mime`—, **sin verificar nada**: sólo para leer metadatos del cert
+/// del firmante (ver [`signed_leaf_not_after`]). `None` si no es un S/MIME firmado
+/// legible. Calca el despacho de tipo de [`verify_message_with_from_trusted`].
+fn signed_data_of(raw: &[u8]) -> Option<SignedData> {
+    let view = as_latin1(raw);
+    let (headers, body) = split_headers(&view);
+    let content_type = headers
+        .get("content-type")
+        .map(parse_content_type)
+        .unwrap_or_default();
+    let der = match content_type.media_type.as_str() {
+        "multipart/signed" => {
+            let is_pkcs7 = content_type
+                .protocol
+                .as_deref()
+                .is_some_and(|p| PKCS7_SIGNATURE_PROTOCOLS.contains(&p));
+            if !is_pkcs7 {
+                return None;
+            }
+            let boundary = content_type.boundary.as_deref()?;
+            let parts = split_parts(body, boundary);
+            if parts.len() != 2 {
+                return None;
+            }
+            signature_part(parts[1])?
+        }
+        "application/pkcs7-mime" | "application/x-pkcs7-mime" => BASE64_STANDARD
+            .decode(strip_whitespace(&from_latin1(body)))
+            .ok()?,
+        _ => return None,
+    };
+    let ci = ContentInfo::from_der(&der).ok()?;
+    if ci.content_type != ID_SIGNED_DATA {
+        return None;
+    }
+    ci.content
+        .to_der()
+        .ok()
+        .and_then(|d| SignedData::from_der(&d).ok())
+}
+
 /// El DER de la firma de la parte `application/pkcs7-signature` (su cuerpo base64
 /// decodificado).
 fn signature_part(part: &str) -> Option<Vec<u8>> {
@@ -980,6 +1047,8 @@ mod decrypt_tests;
 mod detached_content_tests;
 #[cfg(test)]
 mod edge_cases;
+#[cfg(test)]
+mod leaf_not_after_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
