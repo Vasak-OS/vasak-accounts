@@ -1595,6 +1595,23 @@ mod confianza_smime {
             trusted.smime_signer.as_deref(),
             Some("confiable@vasak.test")
         );
+        // El veredicto «válido» guarda el vencimiento de la hoja del firmante, para
+        // re-evaluarlo al abrir (#197).
+        let leaf = crate::store::smime_key::parse_pkcs12(
+            include_bytes!("../../tests/fixtures/smime/trust/hoja-cadena.p12"),
+            PASSWORD,
+        )
+        .unwrap();
+        let leaf = <x509_cert::Certificate as der::Decode>::from_der(&leaf.certs[0]).unwrap();
+        let leaf_not_after = i64::try_from(
+            leaf.tbs_certificate
+                .validity
+                .not_after
+                .to_unix_duration()
+                .as_secs(),
+        )
+        .unwrap();
+        assert_eq!(trusted.smime_not_after, Some(leaf_not_after));
         assert_eq!(trusted.smime_encrypted, Some(1));
         assert!(trusted
             .text_body
@@ -1603,6 +1620,10 @@ mod confianza_smime {
 
         let untrusted = open(&[]);
         assert_eq!(untrusted.smime_status, Some(0), "sin anclas: no verificado");
+        assert_eq!(
+            untrusted.smime_not_after, None,
+            "sólo «válido» guarda vencimiento"
+        );
         assert_eq!(
             untrusted.smime_signer.as_deref(),
             Some("confiable@vasak.test")

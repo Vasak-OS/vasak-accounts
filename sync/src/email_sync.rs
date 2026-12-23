@@ -517,16 +517,24 @@ pub fn opened_rows_decrypting_trusted(
     } else {
         crate::smime_sign::verify_message_trusted(inner, smime_anchors)
     };
-    let (smime_status, smime_signer) = match verification {
+    let (smime_status, smime_signer, smime_not_after) = match verification {
         // Confianza X.509 cerrada hasta un ancla configurada: «válido» (estado 1, que
-        // `email_read.rs` traduce a `SmimeStatus.valid = true`).
-        crate::smime_sign::Verification::SignedTrusted(signer) => (Some(1), Some(signer)),
-        crate::smime_sign::Verification::SignedUntrusted(signer) => (Some(0), Some(signer)),
+        // `email_read.rs` traduce a `SmimeStatus.valid = true`). Se guarda el
+        // vencimiento de la hoja del firmante para **re-evaluar al abrir** (#197): un
+        // «válido» cuyo cert ya venció se sirve como «firmado, no verificado». Si no se
+        // pudiera leer —no debería, tras cerrar la cadena— queda `None` y no se degrada
+        // por vencimiento (fail-safe honesto, nunca un «válido» falso).
+        crate::smime_sign::Verification::SignedTrusted(signer) => (
+            Some(1),
+            Some(signer),
+            crate::smime_sign::signed_leaf_not_after(inner),
+        ),
+        crate::smime_sign::Verification::SignedUntrusted(signer) => (Some(0), Some(signer), None),
         crate::smime_sign::Verification::Unverified(reason) => {
             tracing::debug!(reason, "firma S/MIME no verificada");
-            (None, None)
+            (None, None, None)
         }
-        crate::smime_sign::Verification::NotSigned => (None, None),
+        crate::smime_sign::Verification::NotSigned => (None, None, None),
     };
 
     // 4) Firma PGP. Las candidatas (`pgp_candidates`) son las claves del peerstate
@@ -609,6 +617,7 @@ pub fn opened_rows_decrypting_trusted(
             truncated,
             smime_status,
             smime_signer,
+            smime_not_after,
             smime_encrypted,
             pgp_status,
             pgp_signer,
