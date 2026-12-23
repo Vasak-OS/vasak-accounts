@@ -209,7 +209,9 @@ fn una_ancla_que_no_es_ca_no_cierra() {
 }
 
 #[test]
-fn una_ancla_con_extension_critica_desconocida_no_cierra() {
+fn una_hoja_fuera_del_subtree_rfc822_permitido_del_ancla_no_cierra() {
+    // El ancla restringe a `.vasak.test` (subdominios); la hoja es `vasak.test`,
+    // el host pelado, que NO cae bajo `.vasak.test` (RFC 5280 §4.2.1.10).
     assert!(!closes(
         fixture!("hoja-raiz-name-constraints.p12"),
         &[fixture!("ca-name-constraints.der")]
@@ -381,7 +383,8 @@ fn el_intermedio_con_eku_de_servidor_no_cierra() {
 }
 
 #[test]
-fn el_intermedio_con_name_constraints_critica_no_cierra() {
+fn una_hoja_fuera_del_subtree_rfc822_permitido_del_intermedio_no_cierra() {
+    // Mismo `.vasak.test` y misma hoja, pero la restricción vive en el intermedio.
     assert!(!closes_under_root(fixture!(
         "hoja-intermedio-name-constraints.p12"
     )));
@@ -720,4 +723,79 @@ fn un_intermedio_aceptable_que_no_llega_a_un_ancla_no_tapa_al_que_si() {
     ));
     // Control: sólo el dead-end no cierra.
     assert!(!is_trusted(&leaf, &[dead_end], &anchors(&[CA]), NOW));
+}
+
+// ── Name Constraints (RFC 5280 §4.2.1.10, vasak-accounts#194) ──────────
+//
+// Antes una `nameConstraints` crítica caía por «extensión crítica no entendida»
+// y toda cadena bajo ella fallaba cerrado. Ahora se procesa para `rfc822Name` y
+// `dNSName`. Los cuatro positivos eran rojos sin el cambio (la cadena fallaba
+// cerrado); los negativos son guardas del invariante «nunca aceptar de más»: el
+// motor viejo también los rechazaba (por fallar cerrado), así que son verdes en
+// ambos lados a propósito. El invariante «extensión crítica DESCONOCIDA falla
+// cerrado» sigue cubierto por
+// `la_hoja_con_una_extension_critica_desconocida_no_cierra` (OID 1.2.3.4.5.6).
+
+#[test]
+fn una_hoja_dentro_del_host_rfc822_permitido_del_ancla_cierra() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-email-host.p12"),
+        &[fixture!("ca-nc-permit-email-host.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_en_un_subdominio_del_subtree_rfc822_permitido_cierra() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-email-subdominio.p12"),
+        &[fixture!("ca-nc-base.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_fuera_del_subtree_rfc822_excluido_cierra() {
+    assert!(closes(
+        fixture!("hoja-nc-excluido-fuera.p12"),
+        &[fixture!("ca-nc-base.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_con_dns_dentro_del_subtree_permitido_cierra() {
+    assert!(closes(
+        fixture!("hoja-nc-dns-dentro.p12"),
+        &[fixture!("ca-nc-permit-dns.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_con_correo_fuera_del_subtree_permitido_no_cierra() {
+    assert!(!closes(
+        fixture!("hoja-nc-fuera-de-permitido.p12"),
+        &[fixture!("ca-nc-permit-email-host.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_con_correo_dentro_del_subtree_excluido_no_cierra() {
+    assert!(!closes(
+        fixture!("hoja-nc-excluido-dentro.p12"),
+        &[fixture!("ca-nc-base.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_con_dns_fuera_del_subtree_permitido_no_cierra() {
+    assert!(!closes(
+        fixture!("hoja-nc-dns-fuera.p12"),
+        &[fixture!("ca-nc-permit-dns.der")]
+    ));
+}
+
+#[test]
+fn una_name_constraints_con_ip_no_soportada_falla_cerrado() {
+    assert!(!closes(
+        fixture!("hoja-nc-ip-no-soportada.p12"),
+        &[fixture!("ca-nc-ip.der")]
+    ));
 }
