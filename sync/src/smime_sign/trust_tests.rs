@@ -625,3 +625,99 @@ fn las_anclas_vacias_y_la_cadena_buena_dan_signed_untrusted() {
         Verification::SignedUntrusted(GOOD_FROM.into())
     );
 }
+
+// ── #195: el pathLen no descuenta los intermedios self-issued ──────────
+
+#[test]
+fn un_intermedio_self_issued_no_consume_el_pathlen_de_la_raiz() {
+    // Raíz con pathlen:0 → cert de transición self-issued (subject == issuer) → hoja.
+    assert!(closes(
+        fixture!("hoja-self-issued-intermedio.p12"),
+        &[fixture!("ca-rollover-root.der")]
+    ));
+}
+
+#[test]
+fn un_intermedio_normal_si_consume_el_pathlen_de_la_misma_raiz() {
+    // Control: el positivo cierra por ser self-issued, no porque la raíz admita
+    // cualquier intermedio.
+    assert!(!closes(
+        fixture!("hoja-rollover-intermedio-normal.p12"),
+        &[fixture!("ca-rollover-root.der")]
+    ));
+}
+
+// ── #196: backtracking entre emisores con el mismo subject ─────────────
+
+#[test]
+fn una_ancla_vencida_antes_que_la_renovada_no_tapa_a_la_renovada() {
+    let expired = fixture!("ca-raiz-vencida-mismo-nombre.der");
+    assert!(closes(fixture!("hoja-cadena.p12"), &[expired, CA])); // la vencida primero
+    assert!(closes(fixture!("hoja-cadena.p12"), &[CA, expired])); // el orden no importa
+    assert!(!closes(fixture!("hoja-cadena.p12"), &[expired])); // control: sola, no cierra
+}
+
+#[test]
+fn un_intermedio_vencido_antes_que_su_renovado_no_tapa_al_renovado() {
+    let leaf = chain_of(fixture!("hoja-rollover-intermedio.p12")).0;
+    let expired = Certificate::from_der(fixture!("int-rollover-exp.der")).unwrap();
+    let good = Certificate::from_der(fixture!("int-rollover-good.der")).unwrap();
+    // El vencido va primero en `embedded`: el recorrido codicioso viejo lo elegía y fallaba.
+    assert!(is_trusted(
+        &leaf,
+        &[expired.clone(), good],
+        &anchors(&[CA]),
+        NOW
+    ));
+    // Control: sin el renovado no hay cadena.
+    assert!(!is_trusted(&leaf, &[expired], &anchors(&[CA]), NOW));
+}
+
+// ── #196: la cota de DoS del backtracking ──────────────────────────────
+
+#[test]
+fn un_bag_hostil_de_emisores_del_mismo_subject_no_cuelga_y_no_cierra() {
+    // 8 certs self-signed distintos con el mismo subject y la misma clave: cualquier par
+    // verifica firma, así que sin el presupuesto de verificaciones la búsqueda recorrería
+    // ~8! caminos. Nunca cierra (el subject no está anclado) y termina en tiempo acotado.
+    let leaf = chain_of(fixture!("hoja-bag-hostil.p12")).0;
+    let bag: Vec<Certificate> = [
+        fixture!("hostil-1.der").as_slice(),
+        fixture!("hostil-2.der"),
+        fixture!("hostil-3.der"),
+        fixture!("hostil-4.der"),
+        fixture!("hostil-5.der"),
+        fixture!("hostil-6.der"),
+        fixture!("hostil-7.der"),
+        fixture!("hostil-8.der"),
+    ]
+    .iter()
+    .map(|der| Certificate::from_der(der).expect("cert X.509"))
+    .collect();
+    let started = std::time::Instant::now();
+    assert!(!is_trusted(&leaf, &bag, &anchors(&[CA]), NOW));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "la cota debe cortar la búsqueda: tardó {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn un_intermedio_aceptable_que_no_llega_a_un_ancla_no_tapa_al_que_si() {
+    // #196: el primer candidato (mismo subject y clave que el bueno) es CA aceptable y
+    // firma la hoja, pero su emisor no está anclado: recursa y muere. Hay que retroceder
+    // y cerrar por el intermedio bueno (ejercita el retroceso tras la recursión).
+    let leaf = chain_of(fixture!("hoja-cadena.p12")).0;
+    let dead_end = Certificate::from_der(fixture!("int-rollover-unanchored.der")).unwrap();
+    let good = Certificate::from_der(fixture!("ca-intermedio.der")).unwrap();
+    // El dead-end va primero en `embedded`.
+    assert!(is_trusted(
+        &leaf,
+        &[dead_end.clone(), good],
+        &anchors(&[CA]),
+        NOW
+    ));
+    // Control: sólo el dead-end no cierra.
+    assert!(!is_trusted(&leaf, &[dead_end], &anchors(&[CA]), NOW));
+}
