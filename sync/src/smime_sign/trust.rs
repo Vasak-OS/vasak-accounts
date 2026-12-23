@@ -1566,4 +1566,34 @@ mod fix_tests {
         assert!(is_plausible_hostname("xn--80ak6aa92e.com"));
         assert!(is_plausible_hostname("a-b.example"));
     }
+
+    #[test]
+    fn un_host_con_etiqueta_o_nombre_demasiado_largos_no_es_plausible() {
+        // RFC 1034/1123: etiqueta de hasta 63 octetos, nombre de hasta 253.
+        assert!(!is_plausible_hostname(&format!(
+            "{}.vasak.test",
+            "a".repeat(64)
+        )));
+        // Cuatro etiquetas de 63 más `.vasak.test`: 4*63 + 3 puntos + 11 = 266 > 253.
+        let label = "a".repeat(63);
+        let long = format!("{label}.{label}.{label}.{label}.vasak.test");
+        assert!(long.len() > 253);
+        assert!(!is_plausible_hostname(&long));
+    }
+
+    #[test]
+    fn un_host_con_etiqueta_de_63_y_nombre_corto_sigue_plausible() {
+        assert!(is_plausible_hostname(&format!(
+            "{}.vasak.test",
+            "a".repeat(63)
+        )));
+    }
+
+    #[test]
+    fn un_dns_con_etiqueta_de_64_caracteres_es_malformado() {
+        assert!(matches!(
+            parse_dns_name(&format!("{}.vasak.test", "a".repeat(64))),
+            DnsName::Malformed
+        ));
+    }
 }
