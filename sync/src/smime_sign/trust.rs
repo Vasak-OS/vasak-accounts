@@ -29,14 +29,17 @@
 //! SHA-256; cualquier otra (SHA-1, MD5, RSASSA-PSS, ECDSA P-384/512) cae a «no
 //! confiable», nunca a «válido». Follow-up: revocación y más algoritmos.
 //!
-//! **Simplificaciones conservadoras (rechazan de más, nunca «válido» de más):** el
-//! `pathLenConstraint` cuenta cada intermedio embebido, sin descontar los self-issued
-//! que RFC 5280 §4.2.1.9 excluye (puede rechazar un rollover de clave de una CA que
-//! aparezca como intermedio self-issued); y ante varios emisores con el mismo
-//! `subject` (un ancla vencida junto a su renovada con la misma clave, o intermedios
-//! cross-signed) se prueba sólo el primero que casa nombre+firma, sin reintentar con
-//! los otros si ése falla sus chequeos. Las dos pueden rechazar un camino de rollover
-//! válido, nunca cerrar uno que no deba. Follow-up si aparece la necesidad real.
+//! **Construcción de la cadena:** el `pathLenConstraint` cuenta sólo los intermedios
+//! **no** self-issued que cuelgan debajo de cada emisor, como exige RFC 5280
+//! §4.2.1.9 (un rollover de clave de una CA, que viaja como intermedio self-issued, no
+//! consume cupo). Y ante varios emisores con el mismo `subject` —un ancla vencida junto
+//! a su renovada con la misma clave, o intermedios cross-signed— se prueban **todos**
+//! con backtracking, no sólo el primero que casa nombre+firma: si un candidato no lleva
+//! a un ancla válida, se reintenta con los otros. La búsqueda está acotada por la
+//! profundidad máxima de la cadena y por un presupuesto de verificaciones de firma, para
+//! no recorrer sin fin un `SignedData` hostil que traiga muchos certs del mismo nombre
+//! firmándose entre sí; agotar cualquiera de las dos cotas corta en «no confiable»
+//! (fail-safe: de más nunca sale un «válido» falso).
 
 use const_oid::db::rfc5280::{
     ANY_EXTENDED_KEY_USAGE, ID_CE_BASIC_CONSTRAINTS, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
@@ -60,6 +63,13 @@ use x509_cert::Certificate;
 const RSA_MIN_BITS: usize = 2048;
 /// Tope de profundidad de la cadena, para no recorrer sin fin un bag hostil.
 const MAX_CHAIN_DEPTH: usize = 8;
+/// Presupuesto de verificaciones de firma para toda la búsqueda de cadena. El
+/// backtracking entre emisores con el mismo `subject` (#196) abre la puerta a que un
+/// `SignedData` hostil traiga muchos certs del mismo nombre firmándose entre sí para
+/// forzar una explosión combinatoria de caminos; agotar el presupuesto corta la búsqueda
+/// en «no confiable» (fail-safe). Holgado frente a cualquier cadena legítima (hoja + unos
+/// pocos candidatos de rollover por nivel, profundidad ≤ `MAX_CHAIN_DEPTH`).
+const MAX_SIGNATURE_VERIFICATIONS: usize = 256;
 
 /// Un ancla de confianza: un certificado que la persona u organización marcó como
 /// raíz S/MIME de confianza (almacén `smime_trust_anchors`, migración V22). La
@@ -93,9 +103,9 @@ impl TrustAnchor {
 /// epoch (inyectable para pruebas deterministas). Devuelve `true` sólo cuando la
 /// confianza cierra; en cualquier otro caso `false` (el llamador se queda en
 /// «firmado, no verificado», honesto).
-pub(crate) fn is_trusted(
-    leaf: &Certificate,
-    embedded: &[Certificate],
+pub(crate) fn is_trusted<'a>(
+    leaf: &'a Certificate,
+    embedded: &'a [Certificate],
     anchors: &[TrustAnchor],
     now_unix: u64,
 ) -> bool {
@@ -108,56 +118,117 @@ pub(crate) fn is_trusted(
     if !leaf_is_acceptable(leaf, now_unix) {
         return false;
     }
-    // Construir la cadena hoja → intermedios embebidos → ancla. `intermediates_used`
-    // cuenta los intermedios ya colocados debajo del eslabón actual (para `pathLen`).
-    let mut chain: Vec<&Certificate> = vec![leaf];
-    let mut intermediates_used: usize = 0;
+    // Buscar un camino de confianza hoja → intermedios embebidos → ancla, probando
+    // TODOS los emisores que casan en cada eslabón (backtracking, #196) y sin contar los
+    // intermedios self-issued para el `pathLen` (#195). La profundidad máxima y un
+    // presupuesto de verificaciones de firma acotan la búsqueda ante un bag hostil.
+    let mut chain: Vec<&'a Certificate> = vec![leaf];
+    let mut budget = MAX_SIGNATURE_VERIFICATIONS;
+    find_trust_path(&mut chain, 0, embedded, anchors, now_unix, 0, &mut budget)
+}
 
-    for _ in 0..=MAX_CHAIN_DEPTH {
-        let current = *chain.last().expect("la cadena arranca con la hoja");
-        let issuer_der = match current.tbs_certificate.issuer.to_der() {
-            Ok(der) => der,
-            Err(_) => return false,
-        };
+/// Búsqueda con backtracking de un camino de confianza desde el tope de `chain` hasta un
+/// ancla. Prueba **todos** los emisores con el `subject` que casa el `issuer` del
+/// eslabón —no sólo el primero—, de modo que un primer candidato que no cierra (un ancla
+/// vencida junto a su renovada con la misma clave, o intermedios cross-signed) no descarte
+/// un camino válido por los otros (#196). `intermediates_below` es la cantidad de
+/// intermedios **no** self-issued ya colocados debajo del eslabón actual, la cuenta que
+/// gobierna el `pathLenConstraint` (RFC 5280 §4.2.1.9, #195). `depth` acota el largo de la
+/// cadena y `budget` el total de verificaciones de firma: agotar cualquiera de los dos
+/// corta en «no confiable» (fail-safe, nunca un «válido» de más).
+fn find_trust_path<'a>(
+    chain: &mut Vec<&'a Certificate>,
+    intermediates_below: usize,
+    embedded: &'a [Certificate],
+    anchors: &[TrustAnchor],
+    now_unix: u64,
+    depth: usize,
+    budget: &mut usize,
+) -> bool {
+    if depth > MAX_CHAIN_DEPTH {
+        return false;
+    }
+    let current = *chain.last().expect("la cadena arranca con la hoja");
+    let issuer_der = match current.tbs_certificate.issuer.to_der() {
+        Ok(der) => der,
+        Err(_) => return false,
+    };
 
-        // ¿Un ancla del almacén emitió a `current`? La confianza termina SÓLO acá:
-        // casa el `subject` del ancla con el `issuer` del eslabón y la firma del
-        // eslabón cierra con la clave del ancla. Un cert autofirmado sólo puede
-        // cerrar si ese mismo cert está en el almacén (su `issuer` == su `subject` ==
-        // un ancla y su firma cierra con su propia clave); y aun así, como a todo
-        // ancla se le exige `ca_is_acceptable` (CA con cA=TRUE), pinnear a mano un
-        // autofirmado de **entidad final** NO lo vuelve «válido» (queda honesto). El
-        // vector de la issue —un autofirmado NO anclado— nunca llega acá.
-        if let Some(anchor) = anchors
-            .iter()
-            .find(|a| a.subject_der == issuer_der && verify_cert_signature(current, &a.cert))
-        {
-            // El ancla también tiene que ser una CA vigente y bien formada, y su
-            // `pathLen` tiene que admitir los intermedios que quedaron debajo.
-            return ca_is_acceptable(&anchor.cert, now_unix, intermediates_used);
+    // ¿Algún ancla del almacén emitió a `current`? La confianza termina SÓLO acá: casa el
+    // `subject` del ancla con el `issuer` del eslabón y la firma del eslabón cierra con la
+    // clave del ancla. Se prueban TODAS las anclas que casan el nombre, no sólo la
+    // primera: una vencida y su renovada comparten `subject` (y a veces clave), y basta
+    // con que CUALQUIERA sea una CA vigente, bien formada y con `pathLen` suficiente. Un
+    // autofirmado sólo cierra si ese mismo cert está anclado (y aun así se le exige
+    // `ca_is_acceptable`, así que pinnear una entidad final no la vuelve «válida»); el
+    // vector de la issue —un autofirmado NO anclado— nunca llega acá.
+    for anchor in anchors.iter().filter(|a| a.subject_der == issuer_der) {
+        if *budget == 0 {
+            return false;
         }
-
-        // Si no, buscar entre los certs embebidos uno que haya emitido a `current`,
-        // sin revisitar (corte de ciclos) y verificando la firma de verdad.
-        let parent = embedded.iter().find(|p| {
-            !already_in_chain(&chain, p)
-                && subject_equals(p, &issuer_der)
-                && verify_cert_signature(current, p)
-        });
-        match parent {
-            Some(parent) => {
-                if !ca_is_acceptable(parent, now_unix, intermediates_used) {
-                    return false;
-                }
-                intermediates_used += 1;
-                chain.push(parent);
-            }
-            // No hay cómo subir ni se llegó a un ancla: no hay camino de confianza.
-            None => return false,
+        *budget -= 1;
+        if verify_cert_signature(current, &anchor.cert)
+            && ca_is_acceptable(&anchor.cert, now_unix, intermediates_below)
+        {
+            return true;
         }
     }
-    // Se pasó el tope de profundidad sin cerrar: no confiable.
+
+    // Si ningún ancla cerró, subir por un intermedio embebido y recurrir. Se prueban TODOS
+    // los emisores embebidos que casan nombre+firma y son CA aceptable: si el primero no
+    // lleva a un ancla, el backtracking reintenta con los demás (#196). El corte de ciclos
+    // (`already_in_chain`) evita volver sobre un cert ya usado en este camino.
+    for parent in embedded.iter().filter(|p| subject_equals(p, &issuer_der)) {
+        if already_in_chain(chain.as_slice(), parent) {
+            continue;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if !verify_cert_signature(current, parent) {
+            continue;
+        }
+        if !ca_is_acceptable(parent, now_unix, intermediates_below) {
+            continue;
+        }
+        // RFC 5280 §4.2.1.9: un intermedio self-issued (subject == issuer) no consume cupo
+        // de `pathLen` de los emisores que tiene encima; sí cuenta para `depth`, que acota
+        // el largo real de la cadena.
+        let next_below = if is_self_issued(parent) {
+            intermediates_below
+        } else {
+            intermediates_below + 1
+        };
+        chain.push(parent);
+        let closed = find_trust_path(
+            chain,
+            next_below,
+            embedded,
+            anchors,
+            now_unix,
+            depth + 1,
+            budget,
+        );
+        chain.pop();
+        if closed {
+            return true;
+        }
+    }
+
+    // Ni un ancla ni un intermedio llevaron a un camino de confianza.
     false
+}
+
+/// ¿El cert es **self-issued** (RFC 5280 §4.2.1.9): su `subject` igual a su `issuer` por
+/// DER del `Name`? Un intermedio self-issued —p. ej. el certificado de transición de un
+/// rollover de clave de una CA— no consume cupo de `pathLenConstraint`. Si algún `Name` no
+/// codifica, se trata como **no** self-issued (cuenta para `pathLen`: de más, nunca de
+/// menos).
+fn is_self_issued(cert: &Certificate) -> bool {
+    let subject = cert.tbs_certificate.subject.to_der();
+    let issuer = cert.tbs_certificate.issuer.to_der();
+    matches!((subject, issuer), (Ok(s), Ok(i)) if s == i)
 }
 
 /// ¿El `From` liga a la hoja por un **SAN rfc822Name** (no por el `emailAddress`
