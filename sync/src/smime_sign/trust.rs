@@ -22,12 +22,24 @@
 //! ni claves RSA < 2048. Toda extensión **crítica** que no se entienda hace fallar
 //! cerrado.
 //!
+//! **Name Constraints (RFC 5280 §4.2.1.10):** se procesan de verdad para las formas de
+//! nombre que atan la identidad de correo —`rfc822Name` y `dNSName`—. Un emisor (ancla o
+//! intermedio) con `nameConstraints` restringe a **todos** los certificados que cuelgan
+//! debajo: cada `SAN rfc822Name` y cada `emailAddress` del subject DN de la hoja, y cada
+//! `SAN dNSName`, tiene que caer dentro de algún `permittedSubtree` de su tipo (si hay
+//! alguno de ese tipo) y fuera de todo `excludedSubtree`. Así una CA acotada a su dominio
+//! emite correo «válido» dentro de su espacio y nada afuera. Las formas que el motor no
+//! sabe casar con certeza —`directoryName`, `iPAddress`, `uniformResourceIdentifier`,
+//! cualquier `minimum`≠0 o `maximum` presente, y las `nameConstraints` malformadas (con un
+//! subtree vacío o con los dos campos ausentes), que RFC 5280 prohíbe— **hacen fallar
+//! cerrado** la cadena, igual que antes: de lo que no se sabe procesar nunca sale un
+//! «válido». Follow-up: `directoryName`.
+//!
 //! **Qué NO cubre esta etapa, a propósito y documentado:** revocación (OCSP/CRL) —
-//! `valid` no promete «no revocado»— y Name Constraints (una `nameConstraints`
-//! marcada crítica cae por «extensión crítica no entendida», nunca pasa). Firmas de
-//! certificado soportadas: RSA PKCS#1 v1.5 con SHA-256/384/512 y ECDSA P-256 con
-//! SHA-256; cualquier otra (SHA-1, MD5, RSASSA-PSS, ECDSA P-384/512) cae a «no
-//! confiable», nunca a «válido». Follow-up: revocación y más algoritmos.
+//! `valid` no promete «no revocado»—. Firmas de certificado soportadas: RSA PKCS#1 v1.5
+//! con SHA-256/384/512 y ECDSA P-256 con SHA-256; cualquier otra (SHA-1, MD5, RSASSA-PSS,
+//! ECDSA P-384/512) cae a «no confiable», nunca a «válido». Follow-up: revocación y más
+//! algoritmos.
 //!
 //! **Construcción de la cadena:** el `pathLenConstraint` cuenta sólo los intermedios
 //! **no** self-issued que cuelgan debajo de cada emisor, como exige RFC 5280
@@ -43,7 +55,7 @@
 
 use const_oid::db::rfc5280::{
     ANY_EXTENDED_KEY_USAGE, ID_CE_BASIC_CONSTRAINTS, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
-    ID_CE_SUBJECT_ALT_NAME, ID_KP_EMAIL_PROTECTION,
+    ID_CE_NAME_CONSTRAINTS, ID_CE_SUBJECT_ALT_NAME, ID_KP_EMAIL_PROTECTION,
 };
 use const_oid::db::rfc5912::{
     ECDSA_WITH_SHA_256, SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION,
@@ -54,8 +66,11 @@ use der::{Decode, Encode};
 use rsa::traits::PublicKeyParts;
 use sha2::{Sha256, Sha384, Sha512};
 use signature::Verifier;
+use x509_cert::ext::pkix::constraints::name::GeneralSubtree;
 use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAltName};
+use x509_cert::ext::pkix::{
+    BasicConstraints, ExtendedKeyUsage, KeyUsage, NameConstraints, SubjectAltName,
+};
 use x509_cert::ext::Extension;
 use x509_cert::Certificate;
 
@@ -184,6 +199,7 @@ fn find_trust_path<'a>(
         *budget -= 1;
         if verify_cert_signature(current, &anchor.cert)
             && ca_is_acceptable(&anchor.cert, now_unix, intermediates_below)
+            && name_constraints_allow(&anchor.cert, chain.as_slice())
         {
             return true;
         }
@@ -208,6 +224,13 @@ fn find_trust_path<'a>(
             continue;
         }
         if !ca_is_acceptable(parent, now_unix, intermediates_below) {
+            continue;
+        }
+        // RFC 5280 §4.2.1.10: si este emisor trae `nameConstraints`, todo lo que cuelga
+        // debajo (la cadena actual, hoja incluida) tiene que caer dentro de su espacio de
+        // nombres; si no, no es un camino de confianza por este emisor. `chain` todavía no
+        // incluye a `parent`, así que es exactamente «los subordinados» del emisor.
+        if !name_constraints_allow(parent, chain.as_slice()) {
             continue;
         }
         // RFC 5280 §4.2.1.9: un intermedio self-issued (subject == issuer) no consume cupo
@@ -254,6 +277,16 @@ fn is_self_issued(cert: &Certificate) -> bool {
 /// (RFC 8398 / S/MIME BR). La comparación es ASCII sin distinguir mayúsculas, con los
 /// dos lados no vacíos. El `emailAddress` del subject se sigue aceptando para el
 /// display «firmado, no verificado», pero no para afirmar «válido».
+///
+/// Nota: esta comparación es insensible a mayúsculas también en la parte local, a
+/// propósito, porque los receptores de correo tratan la parte local sin distinguir
+/// mayúsculas (RFC 5321 §2.4) y así ligamos el `From` real del mensaje. Es una
+/// comparación distinta de la de los *name constraints*, que sí distingue
+/// mayúsculas en la parte local (RFC 5280 §7.5) porque compara contra la política
+/// del emisor, no contra el `From`. Las dos reglas sólo podrían discrepar con una
+/// restricción `rfc822Name` de forma *mailbox* con parte local sensible a
+/// mayúsculas (`Admin@host`), inexistente en la práctica; aun ahí el constraint se
+/// evalúa sobre los nombres del cert, nunca se confía de más por esta función.
 pub(crate) fn binds_via_san_rfc822(leaf: &Certificate, from: &str) -> bool {
     let from = from.trim();
     if from.is_empty() {
@@ -281,9 +314,13 @@ pub(crate) fn binds_via_san_rfc822(leaf: &Certificate, from: &str) -> bool {
     false
 }
 
-/// Chequeos de la hoja como **entidad final** de correo.
+/// Chequeos de la hoja como **entidad final** de correo. Una hoja no es CA, y RFC 5280
+/// §4.2.1.10 reserva `nameConstraints` a los certificados de CA: una hoja que lo traiga es
+/// malformada y se rechaza (sin esto, una hoja con la extensión bien formada la daría por
+/// «entendida» y nunca se evaluaría, porque la hoja no emite a nadie).
 fn leaf_is_acceptable(leaf: &Certificate, now_unix: u64) -> bool {
     no_duplicate_extensions(leaf)
+        && find_extension(leaf, ID_CE_NAME_CONSTRAINTS).is_none()
         && is_within_validity(leaf, now_unix)
         && critical_extensions_understood(leaf)
         && key_is_strong(leaf)
@@ -393,12 +430,13 @@ fn critical_extensions_understood(cert: &Certificate) -> bool {
 }
 
 /// ¿Esta extensión crítica es una que el motor sabe procesar **y** cuyo valor
-/// decodifica a su tipo? Los cuatro tipos que esta etapa procesa son `basicConstraints`,
-/// `keyUsage`, `extendedKeyUsage` y `subjectAltName`. Cualquier otro OID crítico
-/// —`nameConstraints`, `policyConstraints`, `authorityKeyIdentifier`/`subjectKeyIdentifier`
-/// (que el motor no procesa: encadena por igualdad del `Name`, nunca por key-id, y que
-/// RFC 5280 §4.2.1.1/§4.2.1.2 exige non-critical)—, o un valor que no decodifica, hace
-/// fallar cerrado.
+/// decodifica a su tipo? Los tipos que esta etapa procesa son `basicConstraints`,
+/// `keyUsage`, `extendedKeyUsage`, `subjectAltName` y `nameConstraints` (esta última sólo
+/// cuando todos sus subtrees usan formas de nombre que el motor sabe casar; ver
+/// `processable_name_constraints`). Cualquier otro OID crítico —`policyConstraints`,
+/// `authorityKeyIdentifier`/`subjectKeyIdentifier` (que el motor no procesa: encadena por
+/// igualdad del `Name`, nunca por key-id, y que RFC 5280 §4.2.1.1/§4.2.1.2 exige
+/// non-critical)—, o un valor que no decodifica, hace fallar cerrado.
 fn critical_extension_is_processable(ext: &Extension) -> bool {
     let value = ext.extn_value.as_bytes();
     match ext.extn_id {
@@ -406,8 +444,456 @@ fn critical_extension_is_processable(ext: &Extension) -> bool {
         ID_CE_KEY_USAGE => KeyUsage::from_der(value).is_ok(),
         ID_CE_EXT_KEY_USAGE => ExtendedKeyUsage::from_der(value).is_ok(),
         ID_CE_SUBJECT_ALT_NAME => SubjectAltName::from_der(value).is_ok(),
+        // `nameConstraints` crítica se honra sólo si el motor puede procesarla por entero;
+        // una forma de nombre no soportada (`directoryName`, `iPAddress`…) o un `minimum`/
+        // `maximum` fuera del perfil hace fallar cerrado, igual que cualquier otra crítica
+        // no entendida.
+        ID_CE_NAME_CONSTRAINTS => name_constraints_from_value(value).is_ok(),
         _ => false,
     }
+}
+
+// ── Name Constraints (RFC 5280 §4.2.1.10) ──────────────────────────────────────────
+//
+// Un emisor con `nameConstraints` acota el espacio de nombres de todos los certificados
+// que cuelgan debajo. El motor procesa las dos formas que atan identidad de correo en
+// S/MIME —`rfc822Name` y `dNSName`, incluida la forma de OpenSSL con punto inicial— y
+// **falla cerrado** ante cualquier otra forma (`directoryName`, `iPAddress`, URI…), ante un
+// `minimum`/`maximum` fuera del perfil, ante una base o un nombre del cert malformados, y si
+// la extensión aparece en una hoja (RFC 5280 §4.2.1.10 la reserva a las CAs). El `rfc822Name`
+// mailbox casa la parte local exacta y el host sin distinguir mayúsculas (RFC 5280 §7.5);
+// los certs self-issued intermedios quedan exentos de las constraints de sus ancestros. La
+// cantidad de subtrees y de nombres está acotada para que una sola firma no habilite un
+// producto cartesiano enorme de comparaciones. La dirección de error es segura en los dos
+// sentidos: un `permittedSubtree` que no casa (demasiado estricto) rechaza una cadena
+// legítima —honesto, nunca de más—, y un `excludedSubtree` que casa de más rechaza también
+// —nunca deja pasar lo que debía excluir—; de lo que no sabe casar con certeza no sale nunca
+// un «válido» de más.
+
+/// Una restricción de subtree ya normalizada: la forma de nombre reducida, y pasada a
+/// minúsculas en la parte sin distinción de mayúsculas (host o dominio), para que el casado
+/// no asigne memoria por comparación (ver `is_strict_subdomain`).
+enum NameConstraint {
+    /// `rfc822Name` mailbox completo: parte local exacta (RFC 5280 §7.5), host sin distinguir
+    /// mayúsculas (ya en minúsculas en `host_lower`).
+    Rfc822Mailbox { local: String, host_lower: String },
+    /// `rfc822Name` host: casa el host del correo (ya en minúsculas).
+    Rfc822Host(String),
+    /// `rfc822Name` con punto inicial (`.host`): subdominio estricto del host del correo.
+    Rfc822Domain(String),
+    /// `dNSName`: el dominio y todos sus subdominios.
+    Dns(String),
+    /// `dNSName` con punto inicial (`.host`, forma de OpenSSL): subdominio estricto, sin el
+    /// apex.
+    DnsDomain(String),
+}
+
+fn is_rfc822_constraint(c: &NameConstraint) -> bool {
+    matches!(
+        c,
+        NameConstraint::Rfc822Mailbox { .. }
+            | NameConstraint::Rfc822Host(_)
+            | NameConstraint::Rfc822Domain(_)
+    )
+}
+
+fn is_dns_constraint(c: &NameConstraint) -> bool {
+    matches!(c, NameConstraint::Dns(_) | NameConstraint::DnsDomain(_))
+}
+
+/// Tope de subtrees por lado de un `nameConstraints`, y de nombres restringibles por
+/// certificado. Un `nameConstraints` o un `subjectAltName` que los exceda hace fallar
+/// cerrado. Una sola verificación de firma no debe habilitar un producto cartesiano enorme
+/// de comparaciones (cada nombre del cert contra cada subtree): los valores reales están en
+/// el orden de la unidad, así que el tope holgado acota el trabajo sin rechazar nada
+/// legítimo.
+const MAX_SUBTREES: usize = 128;
+const MAX_CONSTRAINED_NAMES: usize = 128;
+
+/// Los subtrees permitidos y excluidos de un `nameConstraints`, ya reducidos a las formas
+/// que el motor sabe casar. Construirlo es en sí la prueba de que la extensión es
+/// procesable: si una forma no se soporta, no se construye (ver `name_constraints_from_value`).
+struct NameConstraintSet {
+    permitted: Vec<NameConstraint>,
+    excluded: Vec<NameConstraint>,
+}
+
+/// Parsea y reduce un `nameConstraints` desde el valor DER de la extensión. `Err(())` si
+/// no decodifica como `NameConstraints`, si algún subtree usa una forma de nombre que el
+/// motor no sabe casar (`directoryName`, `iPAddress`, URI, OtherName…), o si trae un
+/// `minimum`≠0 o un `maximum` (RFC 5280 §4.2.1.10 los prohíbe en este perfil). En
+/// cualquiera de esos casos el llamador falla cerrado.
+fn name_constraints_from_value(value: &[u8]) -> Result<NameConstraintSet, ()> {
+    let nc = NameConstraints::from_der(value).map_err(|_| ())?;
+    // RFC 5280 §4.2.1.10: «Conforming CAs MUST NOT issue certificates where name constraints
+    // is an empty sequence. That is, either the permittedSubtrees field or the
+    // excludedSubtrees field MUST be present». Una NC con los dos campos ausentes no
+    // restringe nada pero está marcada como que sí: es malformada, se falla cerrado (de lo
+    // que no se sabe procesar nunca sale un «válido»).
+    if nc.permitted_subtrees.is_none() && nc.excluded_subtrees.is_none() {
+        return Err(());
+    }
+    Ok(NameConstraintSet {
+        permitted: convert_subtrees(nc.permitted_subtrees.as_deref())?,
+        excluded: convert_subtrees(nc.excluded_subtrees.as_deref())?,
+    })
+}
+
+/// Convierte una lista de `GeneralSubtree` a las restricciones que el motor sabe casar, o
+/// `Err(())` si alguna usa una forma no soportada, un `minimum`/`maximum` fuera del perfil,
+/// una base sintácticamente inválida, o si la lista excede `MAX_SUBTREES`. Un campo presente
+/// pero con la lista vacía también falla cerrado: `GeneralSubtrees` es `SIZE (1..MAX)`, pero
+/// der 0.7 decodifica un `SEQUENCE OF` vacío a un `Vec` vacío en vez de a un error, así que
+/// el chequeo lo hace esta etapa.
+fn convert_subtrees(subtrees: Option<&[GeneralSubtree]>) -> Result<Vec<NameConstraint>, ()> {
+    let Some(subtrees) = subtrees else {
+        return Ok(Vec::new()); // campo ausente: no hay restricción de este lado.
+    };
+    if subtrees.is_empty() || subtrees.len() > MAX_SUBTREES {
+        return Err(()); // vacío (malformado, RFC 5280 §4.2.1.10) o desmesurado (fail closed).
+    }
+    let mut out = Vec::new();
+    for subtree in subtrees {
+        // RFC 5280 §4.2.1.10: «the minimum and maximum fields are not used with any name
+        // forms, thus, the minimum MUST be zero, and maximum MUST be absent». Un valor
+        // distinto es un subtree que no sabemos interpretar → fallar cerrado.
+        if subtree.minimum != 0 || subtree.maximum.is_some() {
+            return Err(());
+        }
+        // Decodificar como IA5 no prueba que la base sea un mailbox/host/dominio bien formado:
+        // una base basura (`"."`, `""`) casaría nada y volvería la restricción inofensiva en
+        // vez de fallar cerrado. Se valida y se reduce acá, o se rechaza.
+        let constraint = match &subtree.base {
+            GeneralName::Rfc822Name(name) => parse_rfc822_constraint(name.as_str()).ok_or(())?,
+            GeneralName::DnsName(name) => parse_dns_constraint(name.as_str()).ok_or(())?,
+            // Toda otra forma (directoryName, iPAddress, URI, OtherName…) no se casa acá.
+            _ => return Err(()),
+        };
+        out.push(constraint);
+    }
+    Ok(out)
+}
+
+/// ¿Los `nameConstraints` de `issuer` (si trae) admiten a sus subordinados —la porción de
+/// cadena que cuelga debajo de él, hoja incluida—? Sin `nameConstraints`, `true` (no
+/// restringe). Presente pero no procesable por entero, `false` (fallar cerrado). Un cert
+/// self-issued que no es el final de la cadena queda exento de las constraints de sus
+/// ancestros (RFC 5280 §4.2.1.10): se chequean la hoja y los no self-issued.
+fn name_constraints_allow(issuer: &Certificate, subordinates: &[&Certificate]) -> bool {
+    let Some(ext) = find_extension(issuer, ID_CE_NAME_CONSTRAINTS) else {
+        return true;
+    };
+    let Ok(set) = name_constraints_from_value(ext.extn_value.as_bytes()) else {
+        return false;
+    };
+    subordinates.iter().enumerate().all(|(idx, cert)| {
+        // La hoja es `subordinates[0]` (la cadena arranca con ella). Un intermedio
+        // self-issued (rollover) puede llevar un nombre viejo fuera del subtree del ancestro
+        // mientras emite hacia adentro: a ese cert no se lo chequea contra las constraints de
+        // arriba, pero sus propias constraints (si trae) sí aplican a sus descendientes al
+        // evaluarlo a él como emisor.
+        if idx != 0 && is_self_issued(cert) {
+            return true;
+        }
+        cert_within_name_constraints(&set, cert)
+    })
+}
+
+/// ¿Los nombres de `cert` caen dentro del espacio que define `set`? Rechaza si algún
+/// nombre cae dentro de un `excludedSubtree`, o si —habiendo al menos un `permittedSubtree`
+/// de su tipo— no cae dentro de ninguno. Los tipos se evalúan por separado: un
+/// `permittedSubtree` de `rfc822Name` no restringe un `dNSName`, y viceversa (RFC 5280).
+fn cert_within_name_constraints(set: &NameConstraintSet, cert: &Certificate) -> bool {
+    let Ok((emails, dns_names)) = collect_constrained_names(cert) else {
+        // Un nombre de un tipo restringible presente pero ilegible: fallar cerrado.
+        return false;
+    };
+
+    // Un correo que no sabemos interpretar (malformado: espacios, parte local entre comillas,
+    // `@` de más…) bajo CUALQUIER restricción `rfc822Name` hace fallar cerrado: si no, se lo
+    // daría por fuera de un excluido o se lo trataría como permitido sin serlo.
+    let has_rfc822 = set
+        .permitted
+        .iter()
+        .chain(&set.excluded)
+        .any(is_rfc822_constraint);
+    if has_rfc822 && emails.iter().any(|m| matches!(m, Mailbox::Malformed)) {
+        return false;
+    }
+    // Lo mismo para un `dNSName` del cert con estructura no plausible bajo una restricción
+    // `dNSName`: fallar cerrado, para que no evada un excluido casando de menos.
+    let has_dns = set
+        .permitted
+        .iter()
+        .chain(&set.excluded)
+        .any(is_dns_constraint);
+    if has_dns && dns_names.iter().any(|d| matches!(d, DnsName::Malformed)) {
+        return false;
+    }
+
+    // Excluidos: cae uno solo dentro de un excluido y la cadena se corta. Los nombres
+    // malformados ya hicieron fallar cerrado arriba (si había una restricción de su tipo);
+    // acá se casan sólo los bien formados.
+    for constraint in &set.excluded {
+        let hit = if is_rfc822_constraint(constraint) {
+            emails.iter().any(|e| rfc822_within(constraint, e))
+        } else {
+            dns_names
+                .iter()
+                .any(|d| matches!(d, DnsName::Valid(name) if dns_within(constraint, name)))
+        };
+        if hit {
+            return false;
+        }
+    }
+
+    // Permitidos: sólo restringen los tipos que aparecen en `permitted`. Si hay permitidos
+    // de un tipo, cada nombre del cert de ese tipo tiene que caer dentro de alguno.
+    if set.permitted.iter().any(is_rfc822_constraint)
+        && !emails.iter().all(|email| {
+            set.permitted
+                .iter()
+                .any(|c| is_rfc822_constraint(c) && rfc822_within(c, email))
+        })
+    {
+        return false;
+    }
+    if set.permitted.iter().any(is_dns_constraint)
+        && !dns_names.iter().all(|dns| {
+            matches!(dns, DnsName::Valid(name)
+                if set.permitted.iter().any(|c| is_dns_constraint(c) && dns_within(c, name)))
+        })
+    {
+        return false;
+    }
+    true
+}
+
+/// Reúne los nombres de `cert` que los `nameConstraints` de tipo `rfc822Name`/`dNSName`
+/// restringen: los `rfc822Name`/`dNSName` del `subjectAltName` y los `emailAddress` del
+/// subject DN (legado PKCS#9; se tratan como `rfc822Name`, igual que hace RFC 5280 y
+/// OpenSSL, para no dejar un correo del DN fuera del alcance de la restricción). `Err(())`
+/// si el `subjectAltName` o un `emailAddress` del DN está presente pero no decodifica: un
+/// nombre restringible ilegible hace fallar cerrado, nunca se pasa por alto.
+fn collect_constrained_names(cert: &Certificate) -> Result<(Vec<Mailbox>, Vec<DnsName>), ()> {
+    let mut emails = Vec::new();
+    let mut dns_names = Vec::new();
+
+    if let Some(ext) = find_extension(cert, ID_CE_SUBJECT_ALT_NAME) {
+        let san = SubjectAltName::from_der(ext.extn_value.as_bytes()).map_err(|_| ())?;
+        for name in san.0 {
+            match name {
+                GeneralName::Rfc822Name(email) => emails.push(parse_mailbox(email.as_str())),
+                GeneralName::DnsName(dns) => dns_names.push(parse_dns_name(dns.as_str())),
+                // Otras formas del SAN no las restringe lo que el motor sabe casar.
+                _ => {}
+            }
+            if emails.len() + dns_names.len() > MAX_CONSTRAINED_NAMES {
+                return Err(()); // desmesurado: fallar cerrado (ver `MAX_CONSTRAINED_NAMES`).
+            }
+        }
+    }
+
+    // `emailAddress` (1.2.840.113549.1.9.1) embebido en el subject DN (RFC 5280 §4.1.2.6).
+    const EMAIL_ADDRESS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.1");
+    for rdn in cert.tbs_certificate.subject.0.iter() {
+        for atv in rdn.0.iter() {
+            if atv.oid == EMAIL_ADDRESS {
+                emails.push(parse_mailbox(
+                    &attribute_value_as_string(&atv.value).ok_or(())?,
+                ));
+                if emails.len() + dns_names.len() > MAX_CONSTRAINED_NAMES {
+                    return Err(());
+                }
+            }
+        }
+    }
+
+    Ok((emails, dns_names))
+}
+
+/// Lee el valor de un atributo de nombre como texto, probando las codificaciones de cadena
+/// que un `emailAddress` puede traer (IA5 por PKCS#9; UTF-8 o Printable por holgura de
+/// emisores). `None` si no es ninguna.
+fn attribute_value_as_string(value: &der::Any) -> Option<String> {
+    use der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
+    if let Ok(s) = value.decode_as::<Ia5StringRef<'_>>() {
+        return Some(s.as_str().to_owned());
+    }
+    if let Ok(s) = value.decode_as::<Utf8StringRef<'_>>() {
+        return Some(s.as_str().to_owned());
+    }
+    if let Ok(s) = value.decode_as::<PrintableStringRef<'_>>() {
+        return Some(s.as_str().to_owned());
+    }
+    None
+}
+
+/// Un `rfc822Name` ya separado en parte local y host (en minúsculas), o la marca de que no se
+/// pudo interpretar. Un correo que no es exactamente `local@host` —espacios alrededor, parte
+/// local entre comillas (que puede contener `@`), cero o más de una `@` sin comillas, parte
+/// local o host vacíos— se marca `Malformed`: bajo una restricción `rfc822Name` hace fallar
+/// cerrado, para que un nombre que no sabemos interpretar nunca evada un `excludedSubtree` ni
+/// se dé por permitido.
+enum Mailbox {
+    Parsed { local: String, host_lower: String },
+    Malformed,
+}
+
+/// Parsea un `rfc822Name` del cert a `Mailbox`. Exige la forma simple `dot-atom@host`: parte
+/// local `dot-atom` (RFC 5321) y host estructuralmente plausible, con un único punto final de
+/// FQDN normalizado. Todo lo demás es `Malformed` → falla cerrado bajo una restricción
+/// `rfc822Name`, para que un nombre que no sabemos casar con certeza no evada un
+/// `excludedSubtree` casando de menos. **Deliberadamente no se soportan** la parte local entre
+/// comillas (`"a@b"@host`) ni el host como literal de IP entre corchetes (`user@[192.0.2.1]`):
+/// son formas prácticamente inexistentes en S/MIME y su parseo agregaría superficie en un
+/// camino de confianza; fallar cerrado ante ellas sólo puede rechazar de más (honesto, nunca
+/// confía de más), no dejar pasar nada.
+fn parse_mailbox(raw: &str) -> Mailbox {
+    if raw.trim() != raw || raw.contains('"') {
+        return Mailbox::Malformed;
+    }
+    let mut parts = raw.split('@');
+    let (Some(local), Some(host), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Mailbox::Malformed;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if !is_plausible_local_part(local) || !is_plausible_hostname(host) {
+        return Mailbox::Malformed;
+    }
+    Mailbox::Parsed {
+        local: local.to_owned(),
+        host_lower: host.to_ascii_lowercase(),
+    }
+}
+
+/// Un `dNSName` del cert ya normalizado (minúsculas, sin el punto final de FQDN), o la marca
+/// de que su estructura de host no es plausible. Igual que con `Mailbox`, un `Malformed` bajo
+/// una restricción `dNSName` hace fallar cerrado, para que no evada un `excludedSubtree`.
+enum DnsName {
+    Valid(String),
+    Malformed,
+}
+
+/// Normaliza y valida un `dNSName` del cert. Quita un único punto final de FQDN y exige un
+/// host estructuralmente plausible; si no, `Malformed`.
+fn parse_dns_name(name: &str) -> DnsName {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if is_plausible_hostname(name) {
+        DnsName::Valid(name.to_ascii_lowercase())
+    } else {
+        DnsName::Malformed
+    }
+}
+
+/// Valida y reduce una base `rfc822Name` de subtree a su `NameConstraint`, o `None` si es
+/// sintácticamente inválida (vacía, espacios alrededor, parte local no `dot-atom` o entre
+/// comillas, host no plausible). Se llama al construir el `NameConstraintSet`, no al casar.
+fn parse_rfc822_constraint(base: &str) -> Option<NameConstraint> {
+    if base.is_empty() || base.trim() != base || base.contains('"') {
+        return None;
+    }
+    if let Some(domain) = base.strip_prefix('.') {
+        return is_plausible_hostname(domain)
+            .then(|| NameConstraint::Rfc822Domain(domain.to_ascii_lowercase()));
+    }
+    if let Some(at) = base.find('@') {
+        let (local, host) = (&base[..at], &base[at + 1..]);
+        return (is_plausible_local_part(local) && is_plausible_hostname(host)).then(|| {
+            NameConstraint::Rfc822Mailbox {
+                local: local.to_owned(),
+                host_lower: host.to_ascii_lowercase(),
+            }
+        });
+    }
+    is_plausible_hostname(base).then(|| NameConstraint::Rfc822Host(base.to_ascii_lowercase()))
+}
+
+/// Valida y reduce una base `dNSName` de subtree a su `NameConstraint`, o `None` si es
+/// inválida. Soporta la forma de OpenSSL con punto inicial (`.host`, subdominio estricto).
+fn parse_dns_constraint(base: &str) -> Option<NameConstraint> {
+    if base.trim() != base {
+        return None;
+    }
+    if let Some(domain) = base.strip_prefix('.') {
+        return is_plausible_hostname(domain)
+            .then(|| NameConstraint::DnsDomain(domain.to_ascii_lowercase()));
+    }
+    is_plausible_hostname(base).then(|| NameConstraint::Dns(base.to_ascii_lowercase()))
+}
+
+/// ¿`host` tiene forma de dominio plausible? Estricto en estructura (no vacío, ≤253 octetos,
+/// sin punto inicial ni final, cada etiqueta separada por `.` no vacía, ≤63 octetos, sin guion
+/// al borde, y sólo alfanumérico ASCII o `-`, con lo que incluye punycode `xn--…`) y laxo en
+/// nada más: es lo justo para casar sufijos sin ambigüedad (RFC 1034/1123). Las formas con
+/// punto inicial las maneja quien llama.
+fn is_plausible_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// ¿`local` es una parte local `dot-atom` (RFC 5321)? No vacía, sin punto inicial/final ni
+/// doble punto, y cada carácter es `atext` (alfanumérico ASCII o uno de ``!#$%&'*+-/=?^_`{|}~``)
+/// o el punto separador. No se soporta la forma entre comillas (quien llama la rechaza antes):
+/// de las formas raras se sale fallando cerrado, nunca dándolas por válidas de más.
+fn is_plausible_local_part(local: &str) -> bool {
+    const ATEXT_SYMBOLS: &[u8] = b"!#$%&'*+-/=?^_`{|}~";
+    !local.is_empty()
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || ATEXT_SYMBOLS.contains(&b))
+}
+
+/// ¿El mailbox `mb` cae dentro del subtree `rfc822Name` `constraint`? Parte local exacta,
+/// host sin distinguir mayúsculas (RFC 5280 §7.5). Un `Mailbox::Malformed` no cae en ninguno
+/// (y además fuerza el fallo cerrado en `cert_within_name_constraints`).
+fn rfc822_within(constraint: &NameConstraint, mb: &Mailbox) -> bool {
+    let Mailbox::Parsed { local, host_lower } = mb else {
+        return false;
+    };
+    match constraint {
+        NameConstraint::Rfc822Mailbox {
+            local: base_local,
+            host_lower: base_host,
+        } => local == base_local && host_lower == base_host,
+        NameConstraint::Rfc822Host(base_host) => host_lower == base_host,
+        NameConstraint::Rfc822Domain(base_domain) => is_strict_subdomain(base_domain, host_lower),
+        _ => false,
+    }
+}
+
+/// ¿El nombre DNS `name` (ya normalizado, en minúsculas) cae dentro del subtree `constraint`?
+/// `Dns` casa el apex y los subdominios; `DnsDomain` (punto inicial) sólo subdominios
+/// estrictos.
+fn dns_within(constraint: &NameConstraint, name: &str) -> bool {
+    match constraint {
+        NameConstraint::Dns(base) => name == base || is_strict_subdomain(base, name),
+        NameConstraint::DnsDomain(base) => is_strict_subdomain(base, name),
+        _ => false,
+    }
+}
+
+/// ¿`host` es un subdominio ESTRICTO de `domain` (termina en `.domain` y es más largo)? Los
+/// dos ya en minúsculas, así que la comparación distingue mayúsculas sin dejar de ser
+/// insensible. No incluye el dominio pelado. Sin asignar memoria y seguro en UTF-8.
+fn is_strict_subdomain(domain: &str, host: &str) -> bool {
+    host.len() > domain.len()
+        && host.ends_with(domain)
+        && host[..host.len() - domain.len()].ends_with('.')
 }
 
 /// La clave pública del cert es sólida: RSA ≥ 2048 bits, o una curva que sepamos
@@ -866,5 +1352,258 @@ mod fix_tests {
                 "no detectó el duplicado de la posición {position}"
             );
         }
+    }
+
+    /// `NameConstraints` bien formada: `permittedSubtrees` con un `rfc822Name` `example.com`.
+    /// `30 11 A0 0F 30 0D 81 0B "example.com"`.
+    fn well_formed_name_constraints_der() -> Vec<u8> {
+        let mut der = vec![0x30, 0x11, 0xA0, 0x0F, 0x30, 0x0D, 0x81, 0x0B];
+        der.extend_from_slice(b"example.com");
+        der
+    }
+
+    #[test]
+    fn unas_name_constraints_bien_formadas_se_procesan_y_conservan_su_subtree() {
+        // Control positivo: el endurecimiento no puede romper el caso legítimo.
+        let set = name_constraints_from_value(&well_formed_name_constraints_der())
+            .expect("una NC con un permitted rfc822 es procesable");
+        assert_eq!(set.permitted.len(), 1);
+        assert!(set.excluded.is_empty());
+    }
+
+    #[test]
+    fn unas_name_constraints_con_permitted_subtrees_vacio_no_son_procesables() {
+        // `30 02 A0 00`: [0] presente pero sin ningún GeneralSubtree (SIZE 1..MAX).
+        assert!(name_constraints_from_value(&[0x30, 0x02, 0xA0, 0x00]).is_err());
+    }
+
+    #[test]
+    fn unas_name_constraints_con_excluded_subtrees_vacio_no_son_procesables() {
+        // `30 02 A1 00`: [1] presente pero vacío.
+        assert!(name_constraints_from_value(&[0x30, 0x02, 0xA1, 0x00]).is_err());
+    }
+
+    #[test]
+    fn unas_name_constraints_con_los_dos_campos_ausentes_no_son_procesables() {
+        // `30 00`: RFC 5280 §4.2.1.10 prohíbe la secuencia vacía.
+        assert!(name_constraints_from_value(&[0x30, 0x00]).is_err());
+    }
+
+    #[test]
+    fn un_subtree_vacio_en_un_lado_invalida_las_name_constraints_aunque_el_otro_lado_sea_valido() {
+        // permitted válido + excluded vacío: `30 13 A0 0F <subtree> A1 00`.
+        let mut der = vec![0x30, 0x13, 0xA0, 0x0F, 0x30, 0x0D, 0x81, 0x0B];
+        der.extend_from_slice(b"example.com");
+        der.extend_from_slice(&[0xA1, 0x00]);
+        assert!(name_constraints_from_value(&der).is_err());
+    }
+
+    // ── Hallazgos de la revisión del PR #202 (matcher de Name Constraints) ──
+
+    /// Longitud DER (corta o larga) de `len` bytes.
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xFF {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, len as u8]
+        }
+    }
+
+    /// Envuelve `content` en un TLV de la etiqueta dada.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend(der_len(content.len()));
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// `GeneralSubtree { base: <tag> text }` con `minimum` por omisión.
+    fn subtree(tag: u8, text: &str) -> Vec<u8> {
+        tlv(0x30, &tlv(tag, text.as_bytes()))
+    }
+
+    /// `NameConstraints` con los subtrees dados en `permitted` ([0]) y/o `excluded` ([1]).
+    fn name_constraints_der(permitted: &[Vec<u8>], excluded: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        if !permitted.is_empty() {
+            body.extend(tlv(0xA0, &permitted.concat()));
+        }
+        if !excluded.is_empty() {
+            body.extend(tlv(0xA1, &excluded.concat()));
+        }
+        tlv(0x30, &body)
+    }
+
+    #[test]
+    fn un_correo_con_la_parte_local_entre_comillas_y_arroba_adentro_es_malformado() {
+        // `"a@b"@vasak.test` es un mailbox válido que no soportamos: nunca debe leerse
+        // partido por la `@` de adentro (con lo que evadiría un excluido).
+        assert!(matches!(
+            parse_mailbox("\"a@b\"@vasak.test"),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn un_correo_con_espacio_final_o_inicial_es_malformado() {
+        assert!(matches!(
+            parse_mailbox("confiable@vasak.test "),
+            Mailbox::Malformed
+        ));
+        assert!(matches!(
+            parse_mailbox(" confiable@vasak.test"),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn un_correo_bien_formado_se_parsea_con_la_parte_local_intacta_y_el_host_en_minusculas() {
+        // Control positivo de las dos pruebas de arriba.
+        match parse_mailbox("Admin@Vasak.TEST") {
+            Mailbox::Parsed { local, host_lower } => {
+                assert_eq!(local, "Admin");
+                assert_eq!(host_lower, "vasak.test");
+            }
+            Mailbox::Malformed => panic!("un mailbox simple tiene que parsear"),
+        }
+    }
+
+    #[test]
+    fn una_base_de_subtree_rfc822_que_es_solo_un_punto_no_es_procesable() {
+        // Antes se guardaba la base basura `"."` y la exclusión no casaba con nada.
+        let der = name_constraints_der(&[], &[subtree(0x81, ".")]);
+        assert!(name_constraints_from_value(&der).is_err());
+    }
+
+    #[test]
+    fn una_base_de_subtree_rfc822_valida_si_es_procesable_control_positivo() {
+        let der = name_constraints_der(&[], &[subtree(0x81, "vasak.test")]);
+        let set = name_constraints_from_value(&der).expect("una base válida se procesa");
+        assert_eq!(set.excluded.len(), 1);
+    }
+
+    /// El tope de subtrees (`MAX_SUBTREES`) fijado como literal para que la prueba no
+    /// dependa de la constante: 128.
+    const SUBTREE_CAP: usize = 128;
+
+    #[test]
+    fn mas_subtrees_que_el_tope_no_son_procesables() {
+        let many: Vec<Vec<u8>> = (0..=SUBTREE_CAP)
+            .map(|i| subtree(0x82, &format!("h{i}.vasak.test")))
+            .collect();
+        assert_eq!(many.len(), SUBTREE_CAP + 1);
+        assert!(name_constraints_from_value(&name_constraints_der(&many, &[])).is_err());
+        assert!(name_constraints_from_value(&name_constraints_der(&[], &many)).is_err());
+    }
+
+    #[test]
+    fn justo_el_tope_de_subtrees_si_es_procesable_control_positivo() {
+        let at_cap: Vec<Vec<u8>> = (0..SUBTREE_CAP)
+            .map(|i| subtree(0x82, &format!("h{i}.vasak.test")))
+            .collect();
+        let set = name_constraints_from_value(&name_constraints_der(&at_cap, &[]))
+            .expect("el tope exacto se admite");
+        assert_eq!(set.permitted.len(), SUBTREE_CAP);
+    }
+
+    #[test]
+    fn un_correo_con_doble_punto_final_en_el_host_es_malformado() {
+        // Antes se quitaba un solo punto y el host `vasak.test.` no casaba un excluido.
+        assert!(matches!(
+            parse_mailbox("confiable@vasak.test.."),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn un_correo_con_un_solo_punto_final_en_el_host_sigue_siendo_valido() {
+        // Control: el FQDN con un punto final se normaliza, no se rechaza.
+        match parse_mailbox("confiable@vasak.test.") {
+            Mailbox::Parsed { host_lower, .. } => assert_eq!(host_lower, "vasak.test"),
+            Mailbox::Malformed => panic!("un único punto final es un FQDN válido"),
+        }
+    }
+
+    #[test]
+    fn un_dns_con_doble_punto_final_es_malformado_y_con_uno_se_normaliza() {
+        assert!(matches!(
+            parse_dns_name("host.vasak.test.."),
+            DnsName::Malformed
+        ));
+        match parse_dns_name("Host.Vasak.Test.") {
+            DnsName::Valid(name) => assert_eq!(name, "host.vasak.test"),
+            DnsName::Malformed => panic!("un único punto final es un FQDN válido"),
+        }
+    }
+
+    #[test]
+    fn una_parte_local_con_espacio_en_un_correo_del_cert_es_malformada() {
+        // Antes sólo se miraba el espacio en los bordes del correo entero.
+        assert!(matches!(
+            parse_mailbox("a b@vasak.test"),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn una_parte_local_dot_atom_normal_sigue_valida() {
+        match parse_mailbox("john.doe+tag@vasak.test") {
+            Mailbox::Parsed { local, .. } => assert_eq!(local, "john.doe+tag"),
+            Mailbox::Malformed => panic!("una parte local dot-atom tiene que parsear"),
+        }
+    }
+
+    #[test]
+    fn una_base_rfc822_con_parte_local_con_espacio_no_es_procesable() {
+        assert!(parse_rfc822_constraint("foo bar@vasak.test").is_none());
+    }
+
+    #[test]
+    fn una_base_rfc822_con_parte_local_dot_atom_si_es_procesable_control_positivo() {
+        assert!(parse_rfc822_constraint("foo.bar@vasak.test").is_some());
+    }
+
+    #[test]
+    fn una_etiqueta_de_host_con_guion_al_borde_no_es_plausible() {
+        assert!(!is_plausible_hostname("-host.example"));
+        assert!(!is_plausible_hostname("host-.example"));
+    }
+
+    #[test]
+    fn un_host_con_guion_interno_o_punycode_sigue_plausible() {
+        assert!(is_plausible_hostname("xn--80ak6aa92e.com"));
+        assert!(is_plausible_hostname("a-b.example"));
+    }
+
+    #[test]
+    fn un_host_con_etiqueta_o_nombre_demasiado_largos_no_es_plausible() {
+        // RFC 1034/1123: etiqueta de hasta 63 octetos, nombre de hasta 253.
+        assert!(!is_plausible_hostname(&format!(
+            "{}.vasak.test",
+            "a".repeat(64)
+        )));
+        // Cuatro etiquetas de 63 más `.vasak.test`: 4*63 + 3 puntos + 11 = 266 > 253.
+        let label = "a".repeat(63);
+        let long = format!("{label}.{label}.{label}.{label}.vasak.test");
+        assert!(long.len() > 253);
+        assert!(!is_plausible_hostname(&long));
+    }
+
+    #[test]
+    fn un_host_con_etiqueta_de_63_y_nombre_corto_sigue_plausible() {
+        assert!(is_plausible_hostname(&format!(
+            "{}.vasak.test",
+            "a".repeat(63)
+        )));
+    }
+
+    #[test]
+    fn un_dns_con_etiqueta_de_64_caracteres_es_malformado() {
+        assert!(matches!(
+            parse_dns_name(&format!("{}.vasak.test", "a".repeat(64))),
+            DnsName::Malformed
+        ));
     }
 }
