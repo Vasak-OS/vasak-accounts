@@ -241,6 +241,22 @@ issue intrb "$IDN" ca "$CA0_EXT" sha256 20200101000000Z 20210101000000Z; der int
 key hrb; issue hrb "Bajo rollover de intermedio" intrb "$LEAF_EXT"
 p12 hrb; mv "$OUT/hrb.p12" "$OUT/hoja-rollover-intermedio.p12"   # sólo la hoja
 
+# ── #196 (cota de DoS): bag hostil de certs self-signed con el mismo subject y clave ──
+# 8 certs DISTINTOS (otro número de serie) que se firman válidamente entre sí: el motor
+# ramifica en cada nivel (8! caminos sin el presupuesto), y como el subject no está anclado
+# nunca cierra.
+key hostile
+for i in $(seq 1 8); do
+  openssl req -x509 -new -key hostile.key -set_serial "$i" -subj "/CN=Hostile Root" -sha256 \
+    -not_before $GOOD_FROM -not_after $GOOD_TO \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
+    -out "hostile$i.pem"
+  der "hostile$i" "hostil-$i"
+done
+cp hostile8.pem hostile.pem
+key hh; issue hh "Bajo bag hostil" hostile "$LEAF_EXT"
+p12 hh; mv "$OUT/hh.p12" "$OUT/hoja-bag-hostil.p12"
+
 # ── sign-then-encrypt: firmado por la hoja buena y cifrado a ../cert.pem ─
 printf 'Content-Type: text/plain; charset=utf-8\r\n\r\nmensaje secreto firmado con cadena\r\n' > body.txt
 openssl cms -sign -in body.txt -signer hoja.pem -inkey hoja.key -certfile hoja.chain \

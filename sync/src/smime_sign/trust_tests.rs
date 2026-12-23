@@ -672,3 +672,33 @@ fn un_intermedio_vencido_antes_que_su_renovado_no_tapa_al_renovado() {
     // Control: sin el renovado no hay cadena.
     assert!(!is_trusted(&leaf, &[expired], &anchors(&[CA]), NOW));
 }
+
+// ── #196: la cota de DoS del backtracking ──────────────────────────────
+
+#[test]
+fn un_bag_hostil_de_emisores_del_mismo_subject_no_cuelga_y_no_cierra() {
+    // 8 certs self-signed distintos con el mismo subject y la misma clave: cualquier par
+    // verifica firma, así que sin el presupuesto de verificaciones la búsqueda recorrería
+    // ~8! caminos. Nunca cierra (el subject no está anclado) y termina en tiempo acotado.
+    let leaf = chain_of(fixture!("hoja-bag-hostil.p12")).0;
+    let bag: Vec<Certificate> = [
+        fixture!("hostil-1.der").as_slice(),
+        fixture!("hostil-2.der"),
+        fixture!("hostil-3.der"),
+        fixture!("hostil-4.der"),
+        fixture!("hostil-5.der"),
+        fixture!("hostil-6.der"),
+        fixture!("hostil-7.der"),
+        fixture!("hostil-8.der"),
+    ]
+    .iter()
+    .map(|der| Certificate::from_der(der).expect("cert X.509"))
+    .collect();
+    let started = std::time::Instant::now();
+    assert!(!is_trusted(&leaf, &bag, &anchors(&[CA]), NOW));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "la cota debe cortar la búsqueda: tardó {:?}",
+        started.elapsed()
+    );
+}
