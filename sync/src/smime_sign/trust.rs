@@ -127,15 +127,14 @@ pub(crate) fn is_trusted<'a>(
     // Precomputar el DER del `subject` de cada embebido una sola vez (igual que
     // `TrustAnchor::subject_der`): la búsqueda lo compara en cada nodo sin re-codificar.
     // `None` si no codifica → ese cert nunca casa como emisor (se descarta, fail-safe).
-    let embedded_subjects: Vec<Option<Vec<u8>>> = embedded
+    let candidates: Vec<(&'a Certificate, Option<Vec<u8>>)> = embedded
         .iter()
-        .map(|c| c.tbs_certificate.subject.to_der().ok())
+        .map(|cert| (cert, cert.tbs_certificate.subject.to_der().ok()))
         .collect();
     find_trust_path(
         &mut chain,
         0,
-        embedded,
-        &embedded_subjects,
+        &candidates,
         anchors,
         now_unix,
         0,
@@ -155,8 +154,7 @@ pub(crate) fn is_trusted<'a>(
 fn find_trust_path<'a>(
     chain: &mut Vec<&'a Certificate>,
     intermediates_below: usize,
-    embedded: &'a [Certificate],
-    embedded_subjects: &[Option<Vec<u8>>],
+    candidates: &[(&'a Certificate, Option<Vec<u8>>)],
     anchors: &[TrustAnchor],
     now_unix: u64,
     depth: usize,
@@ -195,7 +193,7 @@ fn find_trust_path<'a>(
     // los emisores embebidos que casan nombre+firma y son CA aceptable: si el primero no
     // lleva a un ancla, el backtracking reintenta con los demás (#196). El corte de ciclos
     // (`already_in_chain`) evita volver sobre un cert ya usado en este camino.
-    for (parent, parent_subject) in embedded.iter().zip(embedded_subjects) {
+    for &(parent, ref parent_subject) in candidates {
         if parent_subject.as_deref() != Some(issuer_der.as_slice()) {
             continue;
         }
@@ -224,8 +222,7 @@ fn find_trust_path<'a>(
         let closed = find_trust_path(
             chain,
             next_below,
-            embedded,
-            embedded_subjects,
+            candidates,
             anchors,
             now_unix,
             depth + 1,
