@@ -277,6 +277,16 @@ fn is_self_issued(cert: &Certificate) -> bool {
 /// (RFC 8398 / S/MIME BR). La comparación es ASCII sin distinguir mayúsculas, con los
 /// dos lados no vacíos. El `emailAddress` del subject se sigue aceptando para el
 /// display «firmado, no verificado», pero no para afirmar «válido».
+///
+/// Nota: esta comparación es insensible a mayúsculas también en la parte local, a
+/// propósito, porque los receptores de correo tratan la parte local sin distinguir
+/// mayúsculas (RFC 5321 §2.4) y así ligamos el `From` real del mensaje. Es una
+/// comparación distinta de la de los *name constraints*, que sí distingue
+/// mayúsculas en la parte local (RFC 5280 §7.5) porque compara contra la política
+/// del emisor, no contra el `From`. Las dos reglas sólo podrían discrepar con una
+/// restricción `rfc822Name` de forma *mailbox* con parte local sensible a
+/// mayúsculas (`Admin@host`), inexistente en la práctica; aun ahí el constraint se
+/// evalúa sobre los nombres del cert, nunca se confía de más por esta función.
 pub(crate) fn binds_via_san_rfc822(leaf: &Certificate, from: &str) -> bool {
     let from = from.trim();
     if from.is_empty() {
