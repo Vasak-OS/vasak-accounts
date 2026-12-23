@@ -799,3 +799,95 @@ fn una_name_constraints_con_ip_no_soportada_falla_cerrado() {
         &[fixture!("ca-nc-ip.der")]
     ));
 }
+
+// ── Endurecimiento del matcher de Name Constraints (revisión del PR #202) ──
+
+#[test]
+fn un_dns_excluido_con_punto_inicial_excluye_a_sus_subdominios() {
+    // Antes el sufijo con doble punto no casaba, el excluido no aplicaba y la hoja se confiaba.
+    assert!(!closes(
+        fixture!("hoja-nc-dns-excluido-punto.p12"),
+        &[fixture!("ca-nc-dns-excluido-punto.der")]
+    ));
+}
+
+#[test]
+fn un_dns_permitido_con_punto_inicial_admite_a_sus_subdominios() {
+    assert!(closes(
+        fixture!("hoja-nc-dns-permitido-punto-dentro.p12"),
+        &[fixture!("ca-nc-dns-permitido-punto.der")]
+    ));
+}
+
+#[test]
+fn un_dns_permitido_con_punto_inicial_no_admite_el_dominio_pelado() {
+    assert!(!closes(
+        fixture!("hoja-nc-dns-permitido-punto-apex.p12"),
+        &[fixture!("ca-nc-dns-permitido-punto.der")]
+    ));
+}
+
+#[test]
+fn la_parte_local_de_un_mailbox_permitido_se_compara_exacta() {
+    // RFC 5280 §7.5: `admin@` no cae en un permitido `Admin@`. Antes se comparaba todo el
+    // correo sin distinguir mayúsculas y se sobre-aceptaba.
+    assert!(!closes(
+        fixture!("hoja-nc-mailbox-otro-case.p12"),
+        &[fixture!("ca-nc-mailbox.der")]
+    ));
+}
+
+#[test]
+fn el_mailbox_permitido_con_el_mismo_case_si_cierra() {
+    // Control de la anterior: lo que separa a las dos es el case de la parte local.
+    assert!(closes(
+        fixture!("hoja-nc-mailbox-mismo-case.p12"),
+        &[fixture!("ca-nc-mailbox.der")]
+    ));
+}
+
+#[test]
+fn un_correo_con_parte_local_entre_comillas_y_arroba_no_evade_un_excluido() {
+    // `"a@b"@vasak.test` no se interpreta: bajo una restricción rfc822 falla cerrado.
+    assert!(!closes(
+        fixture!("hoja-nc-correo-comillas.p12"),
+        &[fixture!("ca-nc-mailbox-excluido.der")]
+    ));
+}
+
+#[test]
+fn un_correo_con_espacio_final_no_evade_un_excluido() {
+    assert!(!closes(
+        fixture!("hoja-nc-correo-espacio-final.p12"),
+        &[fixture!("ca-nc-mailbox-excluido.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_no_ca_con_name_constraints_no_cierra() {
+    // RFC 5280 §4.2.1.10: nameConstraints sólo va en una CA. Antes la extensión crítica se
+    // daba por «entendida» en la hoja y pasaba.
+    assert!(!closes(
+        fixture!("hoja-nc-en-hoja-no-ca.p12"),
+        &[fixture!("ca-nc-hoja.der")]
+    ));
+}
+
+#[test]
+fn un_intermedio_self_issued_con_nombre_viejo_no_queda_atado_al_permitido_del_ancla() {
+    // RFC 5280 §4.2.1.10: un intermedio self-issued (rollover) está exento de las
+    // constraints de su ancestro; la hoja que emite, dentro del subtree, cierra.
+    assert!(closes(
+        fixture!("hoja-nc-self-issued-san-viejo.p12"),
+        &[fixture!("ca-nc-self-issued.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_con_mas_nombres_que_el_tope_no_cierra_aunque_todos_esten_permitidos() {
+    // 129 dNSName, todos dentro de `vasak.test`: defensa de DoS, falla cerrado.
+    assert!(!closes(
+        fixture!("hoja-nc-muchos-nombres.p12"),
+        &[fixture!("ca-nc-muchos-nombres.der")]
+    ));
+}

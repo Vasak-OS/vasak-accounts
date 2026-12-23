@@ -333,6 +333,70 @@ key ncip; ncroot ncip "VasakOS Test Root NC ip" ca-nc-ip \
 key hncip; issue hncip "Bajo NC ip" ncip "$LEAF_EXT"
 p12 hncip; mv "$OUT/hncip.p12" "$OUT/hoja-nc-ip-no-soportada.p12"
 
+# ── Endurecimiento del matcher de Name Constraints (revisión del PR #202) ──
+# Cada fixture ancla en una raíz propia, generada en este mismo corrido.
+
+# dNSName con punto inicial como EXCLUIDO: `.vasak.test` excluye host.vasak.test (antes el
+# sufijo con doble punto no casaba y la hoja se confiaba).
+key ncdx; ncroot ncdx "VasakOS Test Root NC dns excluido punto" ca-nc-dns-excluido-punto \
+  "critical,excluded;DNS:.vasak.test"
+key hncdx; leafsan hncdx "Bajo NC dns excluido punto" ncdx "DNS:host.vasak.test"
+p12 hncdx; mv "$OUT/hncdx.p12" "$OUT/hoja-nc-dns-excluido-punto.p12"
+
+# dNSName con punto inicial como PERMITIDO: subdominio estricto dentro, apex fuera.
+key ncdp; ncroot ncdp "VasakOS Test Root NC dns permitido punto" ca-nc-dns-permitido-punto \
+  "critical,permitted;DNS:.vasak.test"
+key hncdp; leafsan hncdp "Bajo NC dns permitido punto dentro" ncdp "DNS:host.vasak.test"
+p12 hncdp; mv "$OUT/hncdp.p12" "$OUT/hoja-nc-dns-permitido-punto-dentro.p12"
+key hncda; leafsan hncda "Bajo NC dns permitido punto apex" ncdp "DNS:vasak.test"
+p12 hncda; mv "$OUT/hncda.p12" "$OUT/hoja-nc-dns-permitido-punto-apex.p12"
+
+# rfc822 mailbox exacto con mayúscula en la parte local: la parte local se compara EXACTA.
+key ncmb; ncroot ncmb "VasakOS Test Root NC mailbox" ca-nc-mailbox \
+  "critical,permitted;email:Admin@vasak.test"
+key hncmbo; leafsan hncmbo "Bajo NC mailbox otro case" ncmb "email:admin@vasak.test"
+p12 hncmbo; mv "$OUT/hncmbo.p12" "$OUT/hoja-nc-mailbox-otro-case.p12"
+key hncme; leafsan hncme "Bajo NC mailbox mismo case" ncmb "email:Admin@vasak.test"
+p12 hncme; mv "$OUT/hncme.p12" "$OUT/hoja-nc-mailbox-mismo-case.p12"
+
+# Correos que el motor no sabe interpretar, bajo un excluido rfc822: fallan cerrado.
+key ncmx; ncroot ncmx "VasakOS Test Root NC mailbox excluido" ca-nc-mailbox-excluido \
+  "critical,excluded;email:vasak.test"
+# El texto del SAN no puede llevar comillas ni espacio final por la config de openssl (las
+# recorta), así que el rfc822Name se arma en DER crudo: `30 <len> 81 <len> <texto>`.
+san_rfc822_raw() {
+  local text="$1" hex
+  hex=$(printf '%s' "$text" | od -An -tx1 | tr -d ' \n')
+  printf '2.5.29.17=DER:30%02x81%02x%s' $(( ${#text} + 2 )) ${#text} "$hex"
+}
+RAW_LEAF="basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=emailProtection"
+key hncq; issue hncq "Correo con parte local entre comillas" ncmx "$RAW_LEAF\n$(san_rfc822_raw '"a@b"@vasak.test')"
+p12 hncq; mv "$OUT/hncq.p12" "$OUT/hoja-nc-correo-comillas.p12"
+key hncs; issue hncs "Correo con espacio final" ncmx "$RAW_LEAF\n$(san_rfc822_raw 'confiable@vasak.test ')"
+p12 hncs; mv "$OUT/hncs.p12" "$OUT/hoja-nc-correo-espacio-final.p12"
+
+# nameConstraints en una hoja NO CA (RFC 5280 §4.2.1.10 lo prohíbe fuera de una CA).
+key ncl; selfca ncl "VasakOS Test Root NC hoja" "critical,CA:TRUE" "critical,keyCertSign"
+der ncl ca-nc-hoja
+key hncl; issue hncl "Hoja con nameConstraints" ncl \
+  "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=emailProtection\n$SAN\nnameConstraints=critical,permitted;email:vasak.test"
+p12 hncl; mv "$OUT/hncl.p12" "$OUT/hoja-nc-en-hoja-no-ca.p12"
+
+# Intermedio SELF-ISSUED (subject == issuer == el de la raíz) con un SAN viejo fuera del
+# subtree permitido de la raíz, que emite una hoja DENTRO del subtree: la cadena es legítima.
+RSIN="VasakOS Test Root NC self-issued"
+key ncsi; ncroot ncsi "$RSIN" ca-nc-self-issued "critical,permitted;DNS:in.vasak.test"
+key ncsii; issue ncsii "$RSIN" ncsi "$CA_EXT\nsubjectAltName=DNS:old.otro.test"
+key hncsi; leafsan hncsi "Bajo self-issued con SAN viejo" ncsii "DNS:host.in.vasak.test"
+p12 hncsi ncsii; mv "$OUT/hncsi.p12" "$OUT/hoja-nc-self-issued-san-viejo.p12"
+
+# Tope de nombres por cert (defensa DoS): 129 dNSName, todos dentro del permitido.
+key ncmany; ncroot ncmany "VasakOS Test Root NC muchos nombres" ca-nc-muchos-nombres \
+  "critical,permitted;DNS:vasak.test"
+MANY_SAN=$(for i in $(seq 1 129); do printf 'DNS:h%s.vasak.test,' "$i"; done)
+key hncmany; leafsan hncmany "Hoja con 129 nombres" ncmany "${MANY_SAN%,}"
+p12 hncmany; mv "$OUT/hncmany.p12" "$OUT/hoja-nc-muchos-nombres.p12"
+
 # ── sign-then-encrypt: firmado por la hoja buena y cifrado a ../cert.pem ─
 printf 'Content-Type: text/plain; charset=utf-8\r\n\r\nmensaje secreto firmado con cadena\r\n' > body.txt
 openssl cms -sign -in body.txt -signer hoja.pem -inkey hoja.key -certfile hoja.chain \

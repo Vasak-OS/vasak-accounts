@@ -610,13 +610,27 @@ fn cert_within_name_constraints(set: &NameConstraintSet, cert: &Certificate) -> 
     if has_rfc822 && emails.iter().any(|m| matches!(m, Mailbox::Malformed)) {
         return false;
     }
+    // Lo mismo para un `dNSName` del cert con estructura no plausible bajo una restricción
+    // `dNSName`: fallar cerrado, para que no evada un excluido casando de menos.
+    let has_dns = set
+        .permitted
+        .iter()
+        .chain(&set.excluded)
+        .any(is_dns_constraint);
+    if has_dns && dns_names.iter().any(|d| matches!(d, DnsName::Malformed)) {
+        return false;
+    }
 
-    // Excluidos: cae uno solo dentro de un excluido y la cadena se corta.
+    // Excluidos: cae uno solo dentro de un excluido y la cadena se corta. Los nombres
+    // malformados ya hicieron fallar cerrado arriba (si había una restricción de su tipo);
+    // acá se casan sólo los bien formados.
     for constraint in &set.excluded {
         let hit = if is_rfc822_constraint(constraint) {
             emails.iter().any(|e| rfc822_within(constraint, e))
         } else {
-            dns_names.iter().any(|d| dns_within(constraint, d))
+            dns_names
+                .iter()
+                .any(|d| matches!(d, DnsName::Valid(name) if dns_within(constraint, name)))
         };
         if hit {
             return false;
@@ -635,10 +649,9 @@ fn cert_within_name_constraints(set: &NameConstraintSet, cert: &Certificate) -> 
         return false;
     }
     if set.permitted.iter().any(is_dns_constraint)
-        && !dns_names.iter().all(|name| {
-            set.permitted
-                .iter()
-                .any(|c| is_dns_constraint(c) && dns_within(c, name))
+        && !dns_names.iter().all(|dns| {
+            matches!(dns, DnsName::Valid(name)
+                if set.permitted.iter().any(|c| is_dns_constraint(c) && dns_within(c, name)))
         })
     {
         return false;
@@ -652,7 +665,7 @@ fn cert_within_name_constraints(set: &NameConstraintSet, cert: &Certificate) -> 
 /// OpenSSL, para no dejar un correo del DN fuera del alcance de la restricción). `Err(())`
 /// si el `subjectAltName` o un `emailAddress` del DN está presente pero no decodifica: un
 /// nombre restringible ilegible hace fallar cerrado, nunca se pasa por alto.
-fn collect_constrained_names(cert: &Certificate) -> Result<(Vec<Mailbox>, Vec<String>), ()> {
+fn collect_constrained_names(cert: &Certificate) -> Result<(Vec<Mailbox>, Vec<DnsName>), ()> {
     let mut emails = Vec::new();
     let mut dns_names = Vec::new();
 
@@ -661,7 +674,7 @@ fn collect_constrained_names(cert: &Certificate) -> Result<(Vec<Mailbox>, Vec<St
         for name in san.0 {
             match name {
                 GeneralName::Rfc822Name(email) => emails.push(parse_mailbox(email.as_str())),
-                GeneralName::DnsName(dns) => dns_names.push(normalize_dns_name(dns.as_str())),
+                GeneralName::DnsName(dns) => dns_names.push(parse_dns_name(dns.as_str())),
                 // Otras formas del SAN no las restringe lo que el motor sabe casar.
                 _ => {}
             }
@@ -676,7 +689,9 @@ fn collect_constrained_names(cert: &Certificate) -> Result<(Vec<Mailbox>, Vec<St
     for rdn in cert.tbs_certificate.subject.0.iter() {
         for atv in rdn.0.iter() {
             if atv.oid == EMAIL_ADDRESS {
-                emails.push(parse_mailbox(&attribute_value_as_string(&atv.value).ok_or(())?));
+                emails.push(parse_mailbox(
+                    &attribute_value_as_string(&atv.value).ok_or(())?,
+                ));
                 if emails.len() + dns_names.len() > MAX_CONSTRAINED_NAMES {
                     return Err(());
                 }
@@ -716,7 +731,9 @@ enum Mailbox {
 }
 
 /// Parsea un `rfc822Name` del cert a `Mailbox`. No soporta la parte local entre comillas;
-/// normaliza un único punto final del host (FQDN) para que no evada las restricciones de host.
+/// normaliza un único punto final del host (FQDN). El host se valida con
+/// `is_plausible_hostname`: uno estructuralmente inválido (doble punto final, label vacío,
+/// espacios) se marca `Malformed`, para que no evada un `excludedSubtree` casando de menos.
 fn parse_mailbox(raw: &str) -> Mailbox {
     if raw.trim() != raw || raw.contains('"') {
         return Mailbox::Malformed;
@@ -726,7 +743,7 @@ fn parse_mailbox(raw: &str) -> Mailbox {
         return Mailbox::Malformed;
     };
     let host = host.strip_suffix('.').unwrap_or(host);
-    if local.is_empty() || host.is_empty() {
+    if local.is_empty() || !is_plausible_hostname(host) {
         return Mailbox::Malformed;
     }
     Mailbox::Parsed {
@@ -735,10 +752,23 @@ fn parse_mailbox(raw: &str) -> Mailbox {
     }
 }
 
-/// Normaliza un `dNSName` del cert: a minúsculas y sin un único punto final de FQDN (que si
-/// no evadiría el casado de sufijo).
-fn normalize_dns_name(name: &str) -> String {
-    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+/// Un `dNSName` del cert ya normalizado (minúsculas, sin el punto final de FQDN), o la marca
+/// de que su estructura de host no es plausible. Igual que con `Mailbox`, un `Malformed` bajo
+/// una restricción `dNSName` hace fallar cerrado, para que no evada un `excludedSubtree`.
+enum DnsName {
+    Valid(String),
+    Malformed,
+}
+
+/// Normaliza y valida un `dNSName` del cert. Quita un único punto final de FQDN y exige un
+/// host estructuralmente plausible; si no, `Malformed`.
+fn parse_dns_name(name: &str) -> DnsName {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if is_plausible_hostname(name) {
+        DnsName::Valid(name.to_ascii_lowercase())
+    } else {
+        DnsName::Malformed
+    }
 }
 
 /// Valida y reduce una base `rfc822Name` de subtree a su `NameConstraint`, o `None` si es
@@ -786,7 +816,10 @@ fn is_plausible_hostname(host: &str) -> bool {
         && !host.starts_with('.')
         && !host.ends_with('.')
         && host.split('.').all(|label| {
-            !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 
@@ -1328,5 +1361,115 @@ mod fix_tests {
         der.extend_from_slice(b"example.com");
         der.extend_from_slice(&[0xA1, 0x00]);
         assert!(name_constraints_from_value(&der).is_err());
+    }
+
+    // ── Hallazgos de la revisión del PR #202 (matcher de Name Constraints) ──
+
+    /// Longitud DER (corta o larga) de `len` bytes.
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xFF {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, len as u8]
+        }
+    }
+
+    /// Envuelve `content` en un TLV de la etiqueta dada.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend(der_len(content.len()));
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// `GeneralSubtree { base: <tag> text }` con `minimum` por omisión.
+    fn subtree(tag: u8, text: &str) -> Vec<u8> {
+        tlv(0x30, &tlv(tag, text.as_bytes()))
+    }
+
+    /// `NameConstraints` con los subtrees dados en `permitted` ([0]) y/o `excluded` ([1]).
+    fn name_constraints_der(permitted: &[Vec<u8>], excluded: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        if !permitted.is_empty() {
+            body.extend(tlv(0xA0, &permitted.concat()));
+        }
+        if !excluded.is_empty() {
+            body.extend(tlv(0xA1, &excluded.concat()));
+        }
+        tlv(0x30, &body)
+    }
+
+    #[test]
+    fn un_correo_con_la_parte_local_entre_comillas_y_arroba_adentro_es_malformado() {
+        // `"a@b"@vasak.test` es un mailbox válido que no soportamos: nunca debe leerse
+        // partido por la `@` de adentro (con lo que evadiría un excluido).
+        assert!(matches!(
+            parse_mailbox("\"a@b\"@vasak.test"),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn un_correo_con_espacio_final_o_inicial_es_malformado() {
+        assert!(matches!(
+            parse_mailbox("confiable@vasak.test "),
+            Mailbox::Malformed
+        ));
+        assert!(matches!(
+            parse_mailbox(" confiable@vasak.test"),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn un_correo_bien_formado_se_parsea_con_la_parte_local_intacta_y_el_host_en_minusculas() {
+        // Control positivo de las dos pruebas de arriba.
+        match parse_mailbox("Admin@Vasak.TEST") {
+            Mailbox::Parsed { local, host_lower } => {
+                assert_eq!(local, "Admin");
+                assert_eq!(host_lower, "vasak.test");
+            }
+            Mailbox::Malformed => panic!("un mailbox simple tiene que parsear"),
+        }
+    }
+
+    #[test]
+    fn una_base_de_subtree_rfc822_que_es_solo_un_punto_no_es_procesable() {
+        // Antes se guardaba la base basura `"."` y la exclusión no casaba con nada.
+        let der = name_constraints_der(&[], &[subtree(0x81, ".")]);
+        assert!(name_constraints_from_value(&der).is_err());
+    }
+
+    #[test]
+    fn una_base_de_subtree_rfc822_valida_si_es_procesable_control_positivo() {
+        let der = name_constraints_der(&[], &[subtree(0x81, "vasak.test")]);
+        let set = name_constraints_from_value(&der).expect("una base válida se procesa");
+        assert_eq!(set.excluded.len(), 1);
+    }
+
+    /// El tope de subtrees (`MAX_SUBTREES`) fijado como literal para que la prueba no
+    /// dependa de la constante: 128.
+    const SUBTREE_CAP: usize = 128;
+
+    #[test]
+    fn mas_subtrees_que_el_tope_no_son_procesables() {
+        let many: Vec<Vec<u8>> = (0..=SUBTREE_CAP)
+            .map(|i| subtree(0x82, &format!("h{i}.vasak.test")))
+            .collect();
+        assert_eq!(many.len(), SUBTREE_CAP + 1);
+        assert!(name_constraints_from_value(&name_constraints_der(&many, &[])).is_err());
+        assert!(name_constraints_from_value(&name_constraints_der(&[], &many)).is_err());
+    }
+
+    #[test]
+    fn justo_el_tope_de_subtrees_si_es_procesable_control_positivo() {
+        let at_cap: Vec<Vec<u8>> = (0..SUBTREE_CAP)
+            .map(|i| subtree(0x82, &format!("h{i}.vasak.test")))
+            .collect();
+        let set = name_constraints_from_value(&name_constraints_der(&at_cap, &[]))
+            .expect("el tope exacto se admite");
+        assert_eq!(set.permitted.len(), SUBTREE_CAP);
     }
 }
