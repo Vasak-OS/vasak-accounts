@@ -1472,4 +1472,34 @@ mod fix_tests {
             .expect("el tope exacto se admite");
         assert_eq!(set.permitted.len(), SUBTREE_CAP);
     }
+
+    #[test]
+    fn un_correo_con_doble_punto_final_en_el_host_es_malformado() {
+        // Antes se quitaba un solo punto y el host `vasak.test.` no casaba un excluido.
+        assert!(matches!(
+            parse_mailbox("confiable@vasak.test.."),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn un_correo_con_un_solo_punto_final_en_el_host_sigue_siendo_valido() {
+        // Control: el FQDN con un punto final se normaliza, no se rechaza.
+        match parse_mailbox("confiable@vasak.test.") {
+            Mailbox::Parsed { host_lower, .. } => assert_eq!(host_lower, "vasak.test"),
+            Mailbox::Malformed => panic!("un único punto final es un FQDN válido"),
+        }
+    }
+
+    #[test]
+    fn un_dns_con_doble_punto_final_es_malformado_y_con_uno_se_normaliza() {
+        assert!(matches!(
+            parse_dns_name("host.vasak.test.."),
+            DnsName::Malformed
+        ));
+        match parse_dns_name("Host.Vasak.Test.") {
+            DnsName::Valid(name) => assert_eq!(name, "host.vasak.test"),
+            DnsName::Malformed => panic!("un único punto final es un FQDN válido"),
+        }
+    }
 }

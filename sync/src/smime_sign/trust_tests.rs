@@ -891,3 +891,23 @@ fn una_hoja_con_mas_nombres_que_el_tope_no_cierra_aunque_todos_esten_permitidos(
         &[fixture!("ca-nc-muchos-nombres.der")]
     ));
 }
+
+#[test]
+fn un_correo_con_doble_punto_final_en_el_host_no_evade_un_excluido() {
+    // `confiable@vasak.test..` no es un host válido: bajo una restricción rfc822 falla cerrado.
+    // Antes se quitaba un solo punto, el host `vasak.test.` no casaba el excluido y cerraba.
+    assert!(!closes(
+        fixture!("hoja-nc-correo-doble-punto.p12"),
+        &[fixture!("ca-nc-doble-punto.der")]
+    ));
+}
+
+#[test]
+fn un_dns_con_doble_punto_final_no_evade_un_excluido() {
+    // Mismo hueco en dNSName (`host.vasak.test..` bajo `excluded;DNS:vasak.test`); el correo
+    // válido de la hoja no la salva.
+    assert!(!closes(
+        fixture!("hoja-nc-dns-doble-punto.p12"),
+        &[fixture!("ca-nc-dns-doble-punto.der")]
+    ));
+}

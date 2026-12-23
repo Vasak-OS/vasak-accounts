@@ -397,6 +397,29 @@ MANY_SAN=$(for i in $(seq 1 129); do printf 'DNS:h%s.vasak.test,' "$i"; done)
 key hncmany; leafsan hncmany "Hoja con 129 nombres" ncmany "${MANY_SAN%,}"
 p12 hncmany; mv "$OUT/hncmany.p12" "$OUT/hoja-nc-muchos-nombres.p12"
 
+# Host con doble punto final (`vasak.test..`): estructuralmente inválido, falla cerrado bajo
+# una restricción de su tipo (antes se quitaba un solo punto y el host `vasak.test.` evadía
+# el excluido). Se arma en DER crudo con `san_names_raw tag:texto ...` (81=rfc822, 82=dNS).
+san_names_raw() {
+  local body="" item tag text hex
+  for item in "$@"; do
+    tag="${item%%:*}"; text="${item#*:}"
+    hex=$(printf '%s' "$text" | od -An -tx1 | tr -d ' \n')
+    body+=$(printf '%s%02x%s' "$tag" ${#text} "$hex")
+  done
+  printf '2.5.29.17=DER:30%02x%s' $(( ${#body} / 2 )) "$body"
+}
+key ncdd; ncroot ncdd "VasakOS Test Root NC doble punto" ca-nc-doble-punto \
+  "critical,excluded;email:vasak.test"
+key hncdd; issue hncdd "Correo con doble punto final" ncdd "$RAW_LEAF\n$(san_names_raw '81:confiable@vasak.test..')"
+p12 hncdd; mv "$OUT/hncdd.p12" "$OUT/hoja-nc-correo-doble-punto.p12"
+
+key ncdn; ncroot ncdn "VasakOS Test Root NC dns doble punto" ca-nc-dns-doble-punto \
+  "critical,excluded;DNS:vasak.test"
+key hncdn; issue hncdn "DNS con doble punto final" ncdn \
+  "$RAW_LEAF\n$(san_names_raw '82:host.vasak.test..' '81:confiable@otro.test')"
+p12 hncdn; mv "$OUT/hncdn.p12" "$OUT/hoja-nc-dns-doble-punto.p12"
+
 # ── sign-then-encrypt: firmado por la hoja buena y cifrado a ../cert.pem ─
 printf 'Content-Type: text/plain; charset=utf-8\r\n\r\nmensaje secreto firmado con cadena\r\n' > body.txt
 openssl cms -sign -in body.txt -signer hoja.pem -inkey hoja.key -certfile hoja.chain \
