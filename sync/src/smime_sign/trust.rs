@@ -812,17 +812,19 @@ fn parse_dns_constraint(base: &str) -> Option<NameConstraint> {
     is_plausible_hostname(base).then(|| NameConstraint::Dns(base.to_ascii_lowercase()))
 }
 
-/// ¿`host` tiene forma de dominio plausible? Estricto en estructura (no vacío, sin punto
-/// inicial ni final, cada etiqueta separada por `.` no vacía, sin guion al borde, y sólo
-/// alfanumérico ASCII o `-`, con lo que incluye punycode `xn--…`) y laxo en nada más: es lo
-/// justo para casar sufijos sin ambigüedad. Las formas con punto inicial las maneja quien
-/// llama.
+/// ¿`host` tiene forma de dominio plausible? Estricto en estructura (no vacío, ≤253 octetos,
+/// sin punto inicial ni final, cada etiqueta separada por `.` no vacía, ≤63 octetos, sin guion
+/// al borde, y sólo alfanumérico ASCII o `-`, con lo que incluye punycode `xn--…`) y laxo en
+/// nada más: es lo justo para casar sufijos sin ambigüedad (RFC 1034/1123). Las formas con
+/// punto inicial las maneja quien llama.
 fn is_plausible_hostname(host: &str) -> bool {
     !host.is_empty()
+        && host.len() <= 253
         && !host.starts_with('.')
         && !host.ends_with('.')
         && host.split('.').all(|label| {
             !label.is_empty()
+                && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label
