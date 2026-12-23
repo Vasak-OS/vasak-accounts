@@ -730,10 +730,15 @@ enum Mailbox {
     Malformed,
 }
 
-/// Parsea un `rfc822Name` del cert a `Mailbox`. No soporta la parte local entre comillas;
-/// normaliza un único punto final del host (FQDN). El host se valida con
-/// `is_plausible_hostname`: uno estructuralmente inválido (doble punto final, label vacío,
-/// espacios) se marca `Malformed`, para que no evada un `excludedSubtree` casando de menos.
+/// Parsea un `rfc822Name` del cert a `Mailbox`. Exige la forma simple `dot-atom@host`: parte
+/// local `dot-atom` (RFC 5321) y host estructuralmente plausible, con un único punto final de
+/// FQDN normalizado. Todo lo demás es `Malformed` → falla cerrado bajo una restricción
+/// `rfc822Name`, para que un nombre que no sabemos casar con certeza no evada un
+/// `excludedSubtree` casando de menos. **Deliberadamente no se soportan** la parte local entre
+/// comillas (`"a@b"@host`) ni el host como literal de IP entre corchetes (`user@[192.0.2.1]`):
+/// son formas prácticamente inexistentes en S/MIME y su parseo agregaría superficie en un
+/// camino de confianza; fallar cerrado ante ellas sólo puede rechazar de más (honesto, nunca
+/// confía de más), no dejar pasar nada.
 fn parse_mailbox(raw: &str) -> Mailbox {
     if raw.trim() != raw || raw.contains('"') {
         return Mailbox::Malformed;
@@ -743,7 +748,7 @@ fn parse_mailbox(raw: &str) -> Mailbox {
         return Mailbox::Malformed;
     };
     let host = host.strip_suffix('.').unwrap_or(host);
-    if local.is_empty() || !is_plausible_hostname(host) {
+    if !is_plausible_local_part(local) || !is_plausible_hostname(host) {
         return Mailbox::Malformed;
     }
     Mailbox::Parsed {
@@ -772,8 +777,8 @@ fn parse_dns_name(name: &str) -> DnsName {
 }
 
 /// Valida y reduce una base `rfc822Name` de subtree a su `NameConstraint`, o `None` si es
-/// sintácticamente inválida (vacía, espacios alrededor, parte local entre comillas, host no
-/// plausible). Se llama al construir el `NameConstraintSet`, no al casar.
+/// sintácticamente inválida (vacía, espacios alrededor, parte local no `dot-atom` o entre
+/// comillas, host no plausible). Se llama al construir el `NameConstraintSet`, no al casar.
 fn parse_rfc822_constraint(base: &str) -> Option<NameConstraint> {
     if base.is_empty() || base.trim() != base || base.contains('"') {
         return None;
@@ -784,7 +789,7 @@ fn parse_rfc822_constraint(base: &str) -> Option<NameConstraint> {
     }
     if let Some(at) = base.find('@') {
         let (local, host) = (&base[..at], &base[at + 1..]);
-        return (!local.is_empty() && is_plausible_hostname(host)).then(|| {
+        return (is_plausible_local_part(local) && is_plausible_hostname(host)).then(|| {
             NameConstraint::Rfc822Mailbox {
                 local: local.to_owned(),
                 host_lower: host.to_ascii_lowercase(),
@@ -808,19 +813,37 @@ fn parse_dns_constraint(base: &str) -> Option<NameConstraint> {
 }
 
 /// ¿`host` tiene forma de dominio plausible? Estricto en estructura (no vacío, sin punto
-/// inicial ni final, cada etiqueta separada por `.` no vacía y sólo alfanumérico ASCII o `-`,
-/// con lo que incluye punycode `xn--…`) y laxo en nada más: es lo justo para casar sufijos
-/// sin ambigüedad. Las formas con punto inicial las maneja quien llama.
+/// inicial ni final, cada etiqueta separada por `.` no vacía, sin guion al borde, y sólo
+/// alfanumérico ASCII o `-`, con lo que incluye punycode `xn--…`) y laxo en nada más: es lo
+/// justo para casar sufijos sin ambigüedad. Las formas con punto inicial las maneja quien
+/// llama.
 fn is_plausible_hostname(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('.')
         && !host.ends_with('.')
         && host.split('.').all(|label| {
             !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+/// ¿`local` es una parte local `dot-atom` (RFC 5321)? No vacía, sin punto inicial/final ni
+/// doble punto, y cada carácter es `atext` (alfanumérico ASCII o uno de ``!#$%&'*+-/=?^_`{|}~``)
+/// o el punto separador. No se soporta la forma entre comillas (quien llama la rechaza antes):
+/// de las formas raras se sale fallando cerrado, nunca dándolas por válidas de más.
+fn is_plausible_local_part(local: &str) -> bool {
+    const ATEXT_SYMBOLS: &[u8] = b"!#$%&'*+-/=?^_`{|}~";
+    !local.is_empty()
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || ATEXT_SYMBOLS.contains(&b))
 }
 
 /// ¿El mailbox `mb` cae dentro del subtree `rfc822Name` `constraint`? Parte local exacta,
