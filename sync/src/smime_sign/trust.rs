@@ -1525,4 +1525,43 @@ mod fix_tests {
             DnsName::Malformed => panic!("un único punto final es un FQDN válido"),
         }
     }
+
+    #[test]
+    fn una_parte_local_con_espacio_en_un_correo_del_cert_es_malformada() {
+        // Antes sólo se miraba el espacio en los bordes del correo entero.
+        assert!(matches!(
+            parse_mailbox("a b@vasak.test"),
+            Mailbox::Malformed
+        ));
+    }
+
+    #[test]
+    fn una_parte_local_dot_atom_normal_sigue_valida() {
+        match parse_mailbox("john.doe+tag@vasak.test") {
+            Mailbox::Parsed { local, .. } => assert_eq!(local, "john.doe+tag"),
+            Mailbox::Malformed => panic!("una parte local dot-atom tiene que parsear"),
+        }
+    }
+
+    #[test]
+    fn una_base_rfc822_con_parte_local_con_espacio_no_es_procesable() {
+        assert!(parse_rfc822_constraint("foo bar@vasak.test").is_none());
+    }
+
+    #[test]
+    fn una_base_rfc822_con_parte_local_dot_atom_si_es_procesable_control_positivo() {
+        assert!(parse_rfc822_constraint("foo.bar@vasak.test").is_some());
+    }
+
+    #[test]
+    fn una_etiqueta_de_host_con_guion_al_borde_no_es_plausible() {
+        assert!(!is_plausible_hostname("-host.example"));
+        assert!(!is_plausible_hostname("host-.example"));
+    }
+
+    #[test]
+    fn un_host_con_guion_interno_o_punycode_sigue_plausible() {
+        assert!(is_plausible_hostname("xn--80ak6aa92e.com"));
+        assert!(is_plausible_hostname("a-b.example"));
+    }
 }
