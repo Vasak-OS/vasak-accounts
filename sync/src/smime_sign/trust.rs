@@ -29,8 +29,9 @@
 //! `SAN dNSName`, tiene que caer dentro de algún `permittedSubtree` de su tipo (si hay
 //! alguno de ese tipo) y fuera de todo `excludedSubtree`. Así una CA acotada a su dominio
 //! emite correo «válido» dentro de su espacio y nada afuera. Las formas que el motor no
-//! sabe casar con certeza —`directoryName`, `iPAddress`, `uniformResourceIdentifier`, y
-//! cualquier `minimum`≠0 o `maximum` presente, que RFC 5280 prohíbe— **hacen fallar
+//! sabe casar con certeza —`directoryName`, `iPAddress`, `uniformResourceIdentifier`,
+//! cualquier `minimum`≠0 o `maximum` presente, y las `nameConstraints` malformadas (con un
+//! subtree vacío o con los dos campos ausentes), que RFC 5280 prohíbe— **hacen fallar
 //! cerrado** la cadena, igual que antes: de lo que no se sabe procesar nunca sale un
 //! «válido». Follow-up: `directoryName`.
 //!
@@ -474,6 +475,14 @@ struct NameConstraintSet {
 /// cualquiera de esos casos el llamador falla cerrado.
 fn name_constraints_from_value(value: &[u8]) -> Result<NameConstraintSet, ()> {
     let nc = NameConstraints::from_der(value).map_err(|_| ())?;
+    // RFC 5280 §4.2.1.10: «Conforming CAs MUST NOT issue certificates where name constraints
+    // is an empty sequence. That is, either the permittedSubtrees field or the
+    // excludedSubtrees field MUST be present». Una NC con los dos campos ausentes no
+    // restringe nada pero está marcada como que sí: es malformada, se falla cerrado (de lo
+    // que no se sabe procesar nunca sale un «válido»).
+    if nc.permitted_subtrees.is_none() && nc.excluded_subtrees.is_none() {
+        return Err(());
+    }
     Ok(NameConstraintSet {
         permitted: convert_subtrees(nc.permitted_subtrees.as_deref())?,
         excluded: convert_subtrees(nc.excluded_subtrees.as_deref())?,
@@ -482,9 +491,18 @@ fn name_constraints_from_value(value: &[u8]) -> Result<NameConstraintSet, ()> {
 
 /// Convierte una lista de `GeneralSubtree` a las restricciones que el motor sabe casar, o
 /// `Err(())` si alguna usa una forma no soportada o un `minimum`/`maximum` fuera del perfil.
+/// Un campo presente pero con la lista vacía también falla cerrado: `GeneralSubtrees` es
+/// `SIZE (1..MAX)`, pero der 0.7 decodifica un `SEQUENCE OF` vacío a un `Vec` vacío en vez
+/// de a un error, así que el chequeo lo hace esta etapa.
 fn convert_subtrees(subtrees: Option<&[GeneralSubtree]>) -> Result<Vec<NameConstraint>, ()> {
+    let Some(subtrees) = subtrees else {
+        return Ok(Vec::new()); // campo ausente: no hay restricción de este lado.
+    };
+    if subtrees.is_empty() {
+        return Err(()); // presente pero vacío: malformado (RFC 5280 §4.2.1.10).
+    }
     let mut out = Vec::new();
-    for subtree in subtrees.unwrap_or(&[]) {
+    for subtree in subtrees {
         // RFC 5280 §4.2.1.10: «the minimum and maximum fields are not used with any name
         // forms, thus, the minimum MUST be zero, and maximum MUST be absent». Un valor
         // distinto es un subtree que no sabemos interpretar → fallar cerrado.
@@ -1114,5 +1132,49 @@ mod fix_tests {
                 "no detectó el duplicado de la posición {position}"
             );
         }
+    }
+
+    /// `NameConstraints` bien formada: `permittedSubtrees` con un `rfc822Name` `example.com`.
+    /// `30 11 A0 0F 30 0D 81 0B "example.com"`.
+    fn well_formed_name_constraints_der() -> Vec<u8> {
+        let mut der = vec![0x30, 0x11, 0xA0, 0x0F, 0x30, 0x0D, 0x81, 0x0B];
+        der.extend_from_slice(b"example.com");
+        der
+    }
+
+    #[test]
+    fn unas_name_constraints_bien_formadas_se_procesan_y_conservan_su_subtree() {
+        // Control positivo: el endurecimiento no puede romper el caso legítimo.
+        let set = name_constraints_from_value(&well_formed_name_constraints_der())
+            .expect("una NC con un permitted rfc822 es procesable");
+        assert_eq!(set.permitted.len(), 1);
+        assert!(set.excluded.is_empty());
+    }
+
+    #[test]
+    fn unas_name_constraints_con_permitted_subtrees_vacio_no_son_procesables() {
+        // `30 02 A0 00`: [0] presente pero sin ningún GeneralSubtree (SIZE 1..MAX).
+        assert!(name_constraints_from_value(&[0x30, 0x02, 0xA0, 0x00]).is_err());
+    }
+
+    #[test]
+    fn unas_name_constraints_con_excluded_subtrees_vacio_no_son_procesables() {
+        // `30 02 A1 00`: [1] presente pero vacío.
+        assert!(name_constraints_from_value(&[0x30, 0x02, 0xA1, 0x00]).is_err());
+    }
+
+    #[test]
+    fn unas_name_constraints_con_los_dos_campos_ausentes_no_son_procesables() {
+        // `30 00`: RFC 5280 §4.2.1.10 prohíbe la secuencia vacía.
+        assert!(name_constraints_from_value(&[0x30, 0x00]).is_err());
+    }
+
+    #[test]
+    fn un_subtree_vacio_en_un_lado_invalida_las_name_constraints_aunque_el_otro_lado_sea_valido() {
+        // permitted válido + excluded vacío: `30 13 A0 0F <subtree> A1 00`.
+        let mut der = vec![0x30, 0x13, 0xA0, 0x0F, 0x30, 0x0D, 0x81, 0x0B];
+        der.extend_from_slice(b"example.com");
+        der.extend_from_slice(&[0xA1, 0x00]);
+        assert!(name_constraints_from_value(&der).is_err());
     }
 }
