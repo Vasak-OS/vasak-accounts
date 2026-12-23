@@ -148,6 +148,19 @@ deep=(); for i in $(seq 1 12); do deep+=(d$i); done
 der d5 ca-profundo-5
 p12 hd "${deep[@]}"; mv "$OUT/hd.p12" "$OUT/hoja-cadena-profunda.p12"
 
+# ── #195: un intermedio self-issued no consume el pathLen (RFC 5280 §4.2.1.9) ──
+RROOT="VasakOS Test Rollover Root"
+key rsi; selfca rsi "$RROOT" "critical,CA:TRUE,pathlen:0" "critical,keyCertSign"
+der rsi ca-rollover-root
+# Cert de transición self-issued: subject == issuer == RROOT, clave propia, firmado por la raíz.
+key tsi; issue tsi "$RROOT" rsi "$CA0_EXT"
+key hsi; issue hsi "Bajo transicion self-issued" tsi "$LEAF_EXT"
+p12 hsi tsi; mv "$OUT/hsi.p12" "$OUT/hoja-self-issued-intermedio.p12"
+# Control: bajo la MISMA raíz pathlen:0, un intermedio NO self-issued (otro DN) sí gasta cupo.
+key tni; issue tni "Intermedio normal rollover" rsi "$CA0_EXT"
+key hni; issue hni "Bajo intermedio normal" tni "$LEAF_EXT"
+p12 hni tni; mv "$OUT/hni.p12" "$OUT/hoja-rollover-intermedio-normal.p12"
+
 # ── Anclas distintas ───────────────────────────────────────────────────
 # Raíz vencida con una hoja directa vigente.
 key cav; selfca cav "VasakOS Test Root vencida" "critical,CA:TRUE" "critical,keyCertSign" 20200101000000Z 20210101000000Z
@@ -174,6 +187,12 @@ key caw 1024; selfca caw "VasakOS Test Root RSA 1024" "critical,CA:TRUE" "critic
 der caw ca-rsa-1024
 key haw; issue haw "Bajo raíz débil" caw "$LEAF_EXT"
 p12 haw; mv "$OUT/haw.p12" "$OUT/hoja-raiz-rsa-1024.p12"
+
+# ── #196: misma raíz buena (clave y DN) pero vencida, para el backtracking de anclas ──
+openssl req -x509 -new -key ca.key -out caexp.pem -subj "/CN=VasakOS Test SMIME Root" -sha256 \
+  -not_before 20200101000000Z -not_after 20210101000000Z \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign"
+der caexp ca-raiz-vencida-mismo-nombre
 
 # ── El atacante: usurpa el nombre de la raíz con otra clave ────────────
 # Misma CN que la raíz buena, otra clave: el nombre casa, la firma no.
@@ -213,6 +232,14 @@ openssl req -x509 -new -key yo.key -out yo.pem -subj "/CN=CEO falso" -sha256 \
   -addext "subjectAltName=email:ceo@victima.test"
 p12 yo; mv "$OUT/yo.p12" "$OUT/hoja-autofirmada-atacante.p12"
 der yo ca-atacante-autofirmada
+
+# ── #196: dos intermedios con el mismo subject y clave (vencido + renovado) ──
+IDN="VasakOS Test Rollover Intermediate"
+key intrb
+issue intrb "$IDN" ca "$CA0_EXT"; der intrb int-rollover-good
+issue intrb "$IDN" ca "$CA0_EXT" sha256 20200101000000Z 20210101000000Z; der intrb int-rollover-exp
+key hrb; issue hrb "Bajo rollover de intermedio" intrb "$LEAF_EXT"
+p12 hrb; mv "$OUT/hrb.p12" "$OUT/hoja-rollover-intermedio.p12"   # sólo la hoja
 
 # ── sign-then-encrypt: firmado por la hoja buena y cifrado a ../cert.pem ─
 printf 'Content-Type: text/plain; charset=utf-8\r\n\r\nmensaje secreto firmado con cadena\r\n' > body.txt
