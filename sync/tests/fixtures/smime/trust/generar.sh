@@ -420,6 +420,107 @@ key hncdn; issue hncdn "DNS con doble punto final" ncdn \
   "$RAW_LEAF\n$(san_names_raw '82:host.vasak.test..' '81:confiable@otro.test')"
 p12 hncdn; mv "$OUT/hncdn.p12" "$OUT/hoja-nc-dns-doble-punto.p12"
 
+# ── Residuos de Name Constraints (vasak-accounts#203) ──────────────────────────────────
+# Base de subtree con UN punto final de FQDN canónico: tiene que casar igual que sin el punto
+# (antes la raíz entera fallaba cerrado por sobre-rechazo). Una raíz por forma de base.
+key ncp1; ncroot ncp1 "VasakOS Test Root NC permitido host punto final" ca-nc-permit-email-host-punto-final \
+  "critical,permitted;email:vasak.test."
+key hncp1; leafsan hncp1 "Bajo NC permitido host punto final" ncp1 "email:user@vasak.test"
+p12 hncp1; mv "$OUT/hncp1.p12" "$OUT/hoja-nc-permit-email-host-punto-final.p12"
+
+key ncp2; ncroot ncp2 "VasakOS Test Root NC permitido dominio punto final" ca-nc-permit-email-dominio-punto-final \
+  "critical,permitted;email:.vasak.test."
+key hncp2; leafsan hncp2 "Bajo NC permitido dominio punto final" ncp2 "email:user@host.vasak.test"
+p12 hncp2; mv "$OUT/hncp2.p12" "$OUT/hoja-nc-permit-email-dominio-punto-final.p12"
+
+key ncp3; ncroot ncp3 "VasakOS Test Root NC permitido mailbox punto final" ca-nc-permit-mailbox-punto-final \
+  "critical,permitted;email:user@vasak.test."
+key hncp3; leafsan hncp3 "Bajo NC permitido mailbox punto final" ncp3 "email:user@vasak.test"
+p12 hncp3; mv "$OUT/hncp3.p12" "$OUT/hoja-nc-permit-mailbox-punto-final.p12"
+
+key ncp4; ncroot ncp4 "VasakOS Test Root NC permitido dns punto final" ca-nc-permit-dns-punto-final \
+  "critical,permitted;DNS:vasak.test."
+key hncp4; leafsan hncp4 "Bajo NC permitido dns punto final" ncp4 "DNS:host.vasak.test"
+p12 hncp4; mv "$OUT/hncp4.p12" "$OUT/hoja-nc-permit-dns-punto-final.p12"
+
+key ncp5; ncroot ncp5 "VasakOS Test Root NC permitido dns dominio punto final" ca-nc-permit-dns-dominio-punto-final \
+  "critical,permitted;DNS:.vasak.test."
+key hncp5; leafsan hncp5 "Bajo NC permitido dns dominio punto final" ncp5 "DNS:host.vasak.test"
+p12 hncp5; mv "$OUT/hncp5.p12" "$OUT/hoja-nc-permit-dns-dominio-punto-final.p12"
+
+# Excluidos con punto final: la exclusión SIGUE mordiendo tras normalizar (anti fail-open).
+# Cada raíz lleva una hoja que presenta el nombre excluido y otra ajena que tiene que cerrar,
+# para probar que la exclusión es selectiva y no un rechazo en bloque.
+key ncx1; ncroot ncx1 "VasakOS Test Root NC excluido host punto final" ca-nc-excl-email-host-punto-final \
+  "critical,excluded;email:evil.test."
+key hncx1; leafsan hncx1 "Bajo NC excluido host punto final (excluida)" ncx1 "email:user@evil.test"
+p12 hncx1; mv "$OUT/hncx1.p12" "$OUT/hoja-nc-excl-email-host-punto-final-excluida.p12"
+key hncx1o; leafsan hncx1o "Bajo NC excluido host punto final (ajena)" ncx1 "email:user@ok.test"
+p12 hncx1o; mv "$OUT/hncx1o.p12" "$OUT/hoja-nc-excl-email-host-punto-final-ajena.p12"
+
+key ncx2; ncroot ncx2 "VasakOS Test Root NC excluido dominio punto final" ca-nc-excl-email-dominio-punto-final \
+  "critical,excluded;email:.evil.test."
+key hncx2; leafsan hncx2 "Bajo NC excluido dominio punto final (excluida)" ncx2 "email:user@host.evil.test"
+p12 hncx2; mv "$OUT/hncx2.p12" "$OUT/hoja-nc-excl-email-dominio-punto-final-excluida.p12"
+key hncx2o; leafsan hncx2o "Bajo NC excluido dominio punto final (ajena)" ncx2 "email:user@host.ok.test"
+p12 hncx2o; mv "$OUT/hncx2o.p12" "$OUT/hoja-nc-excl-email-dominio-punto-final-ajena.p12"
+
+key ncx3; ncroot ncx3 "VasakOS Test Root NC excluido dns punto final" ca-nc-excl-dns-punto-final \
+  "critical,excluded;DNS:evil.test."
+key hncx3; leafsan hncx3 "Bajo NC excluido dns punto final (excluida)" ncx3 "DNS:host.evil.test"
+p12 hncx3; mv "$OUT/hncx3.p12" "$OUT/hoja-nc-excl-dns-punto-final-excluida.p12"
+key hncx3o; leafsan hncx3o "Bajo NC excluido dns punto final (ajena)" ncx3 "DNS:host.ok.test"
+p12 hncx3o; mv "$OUT/hncx3o.p12" "$OUT/hoja-nc-excl-dns-punto-final-ajena.p12"
+
+key ncx4; ncroot ncx4 "VasakOS Test Root NC excluido dns dominio punto final" ca-nc-excl-dns-dominio-punto-final \
+  "critical,excluded;DNS:.evil.test."
+key hncx4; leafsan hncx4 "Bajo NC excluido dns dominio punto final (excluida)" ncx4 "DNS:host.evil.test"
+p12 hncx4; mv "$OUT/hncx4.p12" "$OUT/hoja-nc-excl-dns-dominio-punto-final-excluida.p12"
+key hncx4o; leafsan hncx4o "Bajo NC excluido dns dominio punto final (ajena)" ncx4 "DNS:host.ok.test"
+p12 hncx4o; mv "$OUT/hncx4o.p12" "$OUT/hoja-nc-excl-dns-dominio-punto-final-ajena.p12"
+
+# directoryName: forma NO soportada a propósito (fail closed). Se arma con un -config porque
+# `dirName:` referencia una sección. La hoja cerraría por su correo (permitido/no excluido):
+# lo único que la hace fallar es la presencia del directoryName, y de cada raíz sale un control
+# idéntico sin él que sí cierra.
+ncroot_dn() { # <nombre> <CN> <salida.der> <nameConstraints con dirName:dn_sec>
+  cat > "$1.cnf" <<CNF
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = v3
+[dn]
+CN = $2
+[v3]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign
+nameConstraints = $4
+[dn_sec]
+C = XX
+O = Excluida
+CNF
+  openssl req -x509 -new -key "$1.key" -out "$1.pem" -config "$1.cnf" -sha256 \
+    -not_before "$GOOD_FROM" -not_after "$GOOD_TO"
+  der "$1" "$3"
+}
+key ncdx1; ncroot_dn ncdx1 "VasakOS Test Root NC excluido directoryName" ca-nc-excl-directoryname \
+  "critical,excluded;email:evil.test,excluded;dirName:dn_sec"
+key hncdx1; leafsan hncdx1 "Bajo NC excluido directoryName" ncdx1 "email:user@vasak.test"
+p12 hncdx1; mv "$OUT/hncdx1.p12" "$OUT/hoja-nc-excl-directoryname.p12"
+key ncdx1c; ncroot ncdx1c "VasakOS Test Root NC excluido sin directoryName" ca-nc-excl-sin-directoryname \
+  "critical,excluded;email:evil.test"
+key hncdx1c; leafsan hncdx1c "Bajo NC excluido sin directoryName" ncdx1c "email:user@vasak.test"
+p12 hncdx1c; mv "$OUT/hncdx1c.p12" "$OUT/hoja-nc-excl-sin-directoryname.p12"
+
+key ncdp1; ncroot_dn ncdp1 "VasakOS Test Root NC permitido directoryName" ca-nc-permit-directoryname \
+  "critical,permitted;email:vasak.test,permitted;dirName:dn_sec"
+key hncdp1; leafsan hncdp1 "Bajo NC permitido directoryName" ncdp1 "email:user@vasak.test"
+p12 hncdp1; mv "$OUT/hncdp1.p12" "$OUT/hoja-nc-permit-directoryname.p12"
+key ncdp1c; ncroot ncdp1c "VasakOS Test Root NC permitido sin directoryName" ca-nc-permit-sin-directoryname \
+  "critical,permitted;email:vasak.test"
+key hncdp1c; leafsan hncdp1c "Bajo NC permitido sin directoryName" ncdp1c "email:user@vasak.test"
+p12 hncdp1c; mv "$OUT/hncdp1c.p12" "$OUT/hoja-nc-permit-sin-directoryname.p12"
+
 # ── sign-then-encrypt: firmado por la hoja buena y cifrado a ../cert.pem ─
 printf 'Content-Type: text/plain; charset=utf-8\r\n\r\nmensaje secreto firmado con cadena\r\n' > body.txt
 openssl cms -sign -in body.txt -signer hoja.pem -inkey hoja.key -certfile hoja.chain \

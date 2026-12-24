@@ -33,7 +33,9 @@
 //! cualquier `minimum`≠0 o `maximum` presente, y las `nameConstraints` malformadas (con un
 //! subtree vacío o con los dos campos ausentes), que RFC 5280 prohíbe— **hacen fallar
 //! cerrado** la cadena, igual que antes: de lo que no se sabe procesar nunca sale un
-//! «válido». Follow-up: `directoryName`.
+//! «válido». `directoryName` se deja deliberadamente como forma no soportada —fail closed—
+//! (vasak-accounts#203: el porqué, en el bloque de Name Constraints de más abajo). Tanto el
+//! nombre presentado como la base del subtree aceptan un único punto final de FQDN canónico.
 //!
 //! **Qué NO cubre esta etapa, a propósito y documentado:** revocación (OCSP/CRL) —
 //! `valid` no promete «no revocado»—. Firmas de certificado soportadas: RSA PKCS#1 v1.5
@@ -457,10 +459,24 @@ fn critical_extension_is_processable(ext: &Extension) -> bool {
 //
 // Un emisor con `nameConstraints` acota el espacio de nombres de todos los certificados
 // que cuelgan debajo. El motor procesa las dos formas que atan identidad de correo en
-// S/MIME —`rfc822Name` y `dNSName`, incluida la forma de OpenSSL con punto inicial— y
+// S/MIME —`rfc822Name` y `dNSName`, incluida la forma de OpenSSL con punto inicial y un único
+// punto final de FQDN normalizado en el host (simétrico con el lado presentado)— y
 // **falla cerrado** ante cualquier otra forma (`directoryName`, `iPAddress`, URI…), ante un
 // `minimum`/`maximum` fuera del perfil, ante una base o un nombre del cert malformados, y si
-// la extensión aparece en una hoja (RFC 5280 §4.2.1.10 la reserva a las CAs). El `rfc822Name`
+// la extensión aparece en una hoja (RFC 5280 §4.2.1.10 la reserva a las CAs).
+//
+// `directoryName` se trata como forma no soportada y hace fallar cerrado la `nameConstraints`
+// ENTERA (igual que `iPAddress`, URI, OtherName). Decisión deliberada (vasak-accounts#203):
+// este motor liga identidad S/MIME por `rfc822Name`/`dNSName`, no por el subject DN, así que una
+// constraint sobre el DN es ortogonal a lo que decide; y una comparación de DN conforme
+// (RFC 5280 §7.1: prefijo de RDNs, RDN multivaluados, StringPrep RFC 4518, múltiples
+// codificaciones de cadena) es una superficie frágil con historial de bypass que no se justifica
+// en un camino de confianza mínimo. El fail-closed sólo puede sobre-rechazar (una firma se
+// muestra no verificada, decisión #2: nunca «válido» mintiendo), nunca confiar de más. Toda
+// forma no soportada DEBE abortar la `nameConstraints` completa y jamás saltarse en silencio:
+// omitir un `excludedSubtree` `directoryName` sería dejar pasar lo que la CA excluyó.
+//
+// El `rfc822Name`
 // mailbox casa la parte local exacta y el host sin distinguir mayúsculas (RFC 5280 §7.5);
 // los certs self-issued intermedios quedan exentos de las constraints de sus ancestros. La
 // cantidad de subtrees y de nombres está acotada para que una sola firma no habilite un
@@ -566,7 +582,11 @@ fn convert_subtrees(subtrees: Option<&[GeneralSubtree]>) -> Result<Vec<NameConst
         let constraint = match &subtree.base {
             GeneralName::Rfc822Name(name) => parse_rfc822_constraint(name.as_str()).ok_or(())?,
             GeneralName::DnsName(name) => parse_dns_constraint(name.as_str()).ok_or(())?,
-            // Toda otra forma (directoryName, iPAddress, URI, OtherName…) no se casa acá.
+            // Toda otra forma (directoryName, iPAddress, URI, OtherName…) aborta la
+            // nameConstraints ENTERA (`Err` all-or-nothing): nunca se salta en silencio, porque
+            // omitir un `excludedSubtree` de una forma no soportada dejaría pasar lo que la CA
+            // excluyó (fail-open). `directoryName` queda deliberadamente afuera, ver el bloque de
+            // Name Constraints de más arriba y vasak-accounts#203.
             _ => return Err(()),
         };
         out.push(constraint);
@@ -789,16 +809,25 @@ fn parse_dns_name(name: &str) -> DnsName {
 /// Valida y reduce una base `rfc822Name` de subtree a su `NameConstraint`, o `None` si es
 /// sintácticamente inválida (vacía, espacios alrededor, parte local no `dot-atom` o entre
 /// comillas, host no plausible). Se llama al construir el `NameConstraintSet`, no al casar.
+/// Un único punto final de FQDN en la porción HOST se normaliza (se quita), simétrico con el
+/// lado presentado (`parse_mailbox`/`parse_dns_name`): una base en forma canónica FQDN
+/// (`host.example.com.`, `.host.example.com.`, `user@host.example.com.`) casa igual que sin el
+/// punto, en vez de fallar cerrado por sobre-rechazo (vasak-accounts#203). Se quita exactamente
+/// uno: un doble punto final (`host..`) deja `host.`, que `is_plausible_hostname` rechaza →
+/// `None` → falla cerrado, igual que el lado presentado. La parte local no se toca (un punto
+/// final en ella —`user.@h`— lo sigue rechazando `is_plausible_local_part`).
 fn parse_rfc822_constraint(base: &str) -> Option<NameConstraint> {
     if base.is_empty() || base.trim() != base || base.contains('"') {
         return None;
     }
     if let Some(domain) = base.strip_prefix('.') {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
         return is_plausible_hostname(domain)
             .then(|| NameConstraint::Rfc822Domain(domain.to_ascii_lowercase()));
     }
     if let Some(at) = base.find('@') {
         let (local, host) = (&base[..at], &base[at + 1..]);
+        let host = host.strip_suffix('.').unwrap_or(host);
         return (is_plausible_local_part(local) && is_plausible_hostname(host)).then(|| {
             NameConstraint::Rfc822Mailbox {
                 local: local.to_owned(),
@@ -806,19 +835,25 @@ fn parse_rfc822_constraint(base: &str) -> Option<NameConstraint> {
             }
         });
     }
-    is_plausible_hostname(base).then(|| NameConstraint::Rfc822Host(base.to_ascii_lowercase()))
+    let host = base.strip_suffix('.').unwrap_or(base);
+    is_plausible_hostname(host).then(|| NameConstraint::Rfc822Host(host.to_ascii_lowercase()))
 }
 
 /// Valida y reduce una base `dNSName` de subtree a su `NameConstraint`, o `None` si es
-/// inválida. Soporta la forma de OpenSSL con punto inicial (`.host`, subdominio estricto).
+/// inválida. Soporta la forma de OpenSSL con punto inicial (`.host`, subdominio estricto) y
+/// normaliza un único punto final de FQDN en el host, igual que `parse_rfc822_constraint` y el
+/// lado presentado (vasak-accounts#203): una base `host.example.com.` casa como
+/// `host.example.com`; un doble punto final (`host..`) sigue fallando cerrado.
 fn parse_dns_constraint(base: &str) -> Option<NameConstraint> {
     if base.trim() != base {
         return None;
     }
     if let Some(domain) = base.strip_prefix('.') {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
         return is_plausible_hostname(domain)
             .then(|| NameConstraint::DnsDomain(domain.to_ascii_lowercase()));
     }
+    let base = base.strip_suffix('.').unwrap_or(base);
     is_plausible_hostname(base).then(|| NameConstraint::Dns(base.to_ascii_lowercase()))
 }
 
@@ -1605,5 +1640,106 @@ mod fix_tests {
             parse_dns_name(&format!("{}.vasak.test", "a".repeat(64))),
             DnsName::Malformed
         ));
+    }
+
+    // ── Residuos de Name Constraints (vasak-accounts#203) ──
+
+    /// Las cinco ramas reducidas deben ser idénticas con y sin un único punto final.
+    #[test]
+    fn una_base_rfc822_con_punto_final_se_reduce_igual_que_sin_el() {
+        let con = parse_rfc822_constraint("vasak.test.");
+        assert!(matches!(&con, Some(NameConstraint::Rfc822Host(h)) if h == "vasak.test"));
+        let con = parse_rfc822_constraint(".Vasak.Test.");
+        assert!(matches!(&con, Some(NameConstraint::Rfc822Domain(d)) if d == "vasak.test"));
+        let con = parse_rfc822_constraint("user@Vasak.Test.");
+        assert!(matches!(&con,
+            Some(NameConstraint::Rfc822Mailbox { local, host_lower })
+                if local == "user" && host_lower == "vasak.test"));
+    }
+
+    #[test]
+    fn una_base_dns_con_punto_final_se_reduce_igual_que_sin_el() {
+        let con = parse_dns_constraint("vasak.test.");
+        assert!(matches!(&con, Some(NameConstraint::Dns(h)) if h == "vasak.test"));
+        let con = parse_dns_constraint(".vasak.test.");
+        assert!(matches!(&con, Some(NameConstraint::DnsDomain(d)) if d == "vasak.test"));
+    }
+
+    #[test]
+    fn la_parte_local_de_una_base_mailbox_no_se_normaliza() {
+        // Un punto final en la parte local sigue siendo inválido (dot-atom).
+        assert!(parse_rfc822_constraint("user.@vasak.test").is_none());
+        assert!(parse_rfc822_constraint("user.@vasak.test.").is_none());
+    }
+
+    #[test]
+    fn una_base_con_doble_punto_final_o_vacia_tras_el_strip_falla_cerrado() {
+        for base in [
+            "vasak.test..",
+            ".vasak.test..",
+            "user@vasak.test..",
+            ".",
+            "..",
+        ] {
+            assert!(parse_rfc822_constraint(base).is_none(), "rfc822 {base:?}");
+        }
+        for base in ["vasak.test..", ".vasak.test..", ".", "..", ""] {
+            assert!(parse_dns_constraint(base).is_none(), "dns {base:?}");
+        }
+        // Host vacío tras quitar el punto final.
+        assert!(parse_rfc822_constraint("user@.").is_none());
+    }
+
+    #[test]
+    fn un_excluido_con_punto_final_se_construye_y_conserva_su_exclusion() {
+        let der = name_constraints_der(
+            &[],
+            &[subtree(0x81, "evil.test."), subtree(0x82, ".evil.test.")],
+        );
+        let set = name_constraints_from_value(&der).expect("bases con un punto final procesan");
+        assert!(matches!(&set.excluded[0], NameConstraint::Rfc822Host(h) if h == "evil.test"));
+        assert!(matches!(&set.excluded[1], NameConstraint::DnsDomain(d) if d == "evil.test"));
+    }
+
+    #[test]
+    fn una_base_con_doble_punto_final_en_un_subtree_hace_fallar_las_name_constraints() {
+        let der = name_constraints_der(&[subtree(0x81, "vasak.test..")], &[]);
+        assert!(name_constraints_from_value(&der).is_err());
+        let der = name_constraints_der(&[], &[subtree(0x82, "vasak.test..")]);
+        assert!(name_constraints_from_value(&der).is_err());
+    }
+
+    #[test]
+    fn un_subtree_directoryname_hace_fallar_las_name_constraints_enteras() {
+        // `directoryName` ([4], Name) con un RDN C=XX, como base de un GeneralSubtree.
+        // Name = SEQUENCE { SET { SEQUENCE { OID 2.5.4.6, PrintableString "XX" } } }
+        let rdn = tlv(
+            0x31,
+            &tlv(
+                0x30,
+                &[tlv(0x06, &[0x55, 0x04, 0x06]), tlv(0x13, b"XX")].concat(),
+            ),
+        );
+        let dir_name = tlv(0xA4, &tlv(0x30, &rdn));
+        let dir_subtree = tlv(0x30, &dir_name);
+        // Solo excluido, solo permitido, y junto a un subtree rfc822 perfectamente válido:
+        // all-or-nothing, nunca se salta en silencio.
+        let valid = subtree(0x81, "vasak.test");
+        assert!(
+            name_constraints_from_value(&name_constraints_der(&[], &[dir_subtree.clone()]))
+                .is_err()
+        );
+        assert!(
+            name_constraints_from_value(&name_constraints_der(&[dir_subtree.clone()], &[]))
+                .is_err()
+        );
+        assert!(name_constraints_from_value(&name_constraints_der(
+            &[valid.clone()],
+            &[dir_subtree.clone()]
+        ))
+        .is_err());
+        assert!(
+            name_constraints_from_value(&name_constraints_der(&[dir_subtree], &[valid])).is_err()
+        );
     }
 }
