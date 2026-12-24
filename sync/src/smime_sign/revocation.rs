@@ -210,11 +210,10 @@ fn issuer_subject_key_id(issuer: &Certificate) -> Option<Vec<u8>> {
     Some(ski.0.as_bytes().to_vec())
 }
 
-/// ¿El serial de la hoja está entre los revocados de la CRL? Comparación por la magnitud
-/// canónica del serial (se normaliza el padding de signo en **ambos** lados, por si un
-/// lado trae un `0x00` líder y el otro no). `x509-cert` ya acota el serial a ≤ 20 octetos
-/// al decodificar, así que no hay seriales desmesurados que alojar. Barrido O(n), con el
-/// `n` acotado por el tope de bytes de la CRL.
+/// ¿El serial de la hoja está entre los revocados de la CRL? Compara por la magnitud del
+/// serial. `x509-cert` ya acota el serial a ≤ 20 octetos al decodificar, así que no hay
+/// seriales desmesurados que alojar. Barrido O(n), con el `n` acotado por el tope de bytes
+/// de la CRL.
 fn serial_listed(tbs: &TbsCertList, leaf: &Certificate) -> bool {
     let Some(revoked) = &tbs.revoked_certificates else {
         return false;
@@ -225,8 +224,13 @@ fn serial_listed(tbs: &TbsCertList, leaf: &Certificate) -> bool {
         .any(|rc| normalized_serial(rc.serial_number.as_bytes()) == target)
 }
 
-/// La magnitud canónica de un serial DER INTEGER: sin ceros líderes (de padding de signo o
-/// de una codificación no mínima hostil). Deja al menos un byte (el serial cero es `[0]`).
+/// La magnitud de un serial DER INTEGER, sin su `0x00` de padding de signo. Es
+/// **redundante**, no una defensa: `x509-cert` decodifica los seriales a su forma canónica
+/// mínima en los **dos** lados (el de la hoja y el de la entrada revocada son del mismo
+/// tipo y decoder, y una codificación no mínima ni siquiera decodifica), así que para un
+/// mismo valor ambos ya son byte-idénticos con o sin este paso. Se deja como normalización
+/// defensiva, barata, por si en el futuro un serial llegara por una vía que no pase por el
+/// decoder de `x509-cert`. Deja al menos un byte (el serial cero es `[0]`).
 fn normalized_serial(bytes: &[u8]) -> &[u8] {
     let mut b = bytes;
     while b.len() > 1 && b[0] == 0x00 {
