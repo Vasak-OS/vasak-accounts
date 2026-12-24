@@ -5082,6 +5082,185 @@ mod tests {
         assert!(anchors_on_bus(&client).await.is_empty());
     }
 
+    const SMIME_CA: &[u8] = include_bytes!("../tests/fixtures/smime/trust/ca.der");
+
+    /// Una cuenta con un ancla S/MIME sembrada **directo por el manager** (no por
+    /// el bus), para que el permiso de `store.email` no quede en el caché de 30 s
+    /// por haber agregado el ancla con la llamada gateada.
+    async fn api_with_anchor(label: &str, accounts: Vec<broker::Account>, answer: Answer) -> Api {
+        let api = Api::new(label, accounts, answer).await;
+        assert!(api
+            .manager
+            .add_smime_trust_anchor("cuenta", SMIME_CA)
+            .await
+            .unwrap());
+        api
+    }
+
+    /// Una cuenta de sólo contactos: sin área de correo, y por lo tanto sin anclas.
+    fn contacts_only(id: &str) -> broker::Account {
+        let mut account = account(id, false);
+        account.capabilities = vec!["contacts".into()];
+        account
+    }
+
+    /// **Vaciar la base se lleva las anclas de confianza S/MIME**, así que pide
+    /// `store.email` igual que `AddSmimeTrustAnchor` (`vasak-accounts#198`). Sin el
+    /// permiso: `AccessDenied`, y **el ancla sobrevive** (la base no se rehízo).
+    #[tokio::test]
+    async fn sin_store_email_vaciar_la_base_no_borra_las_anclas_smime() {
+        let mut api = api_with_anchor(
+            "api-vaciar-neg",
+            vec![account("cuenta", false)],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+
+        let result = call_unit(&client, "ClearStore", &("cuenta",)).await;
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(
+            anchors_on_bus(&client).await.len(),
+            1,
+            "el ancla tenía que sobrevivir a un ClearStore negado"
+        );
+    }
+
+    /// Lo mismo para apagar: `SetStoreEnabled(false)` borra la base y las anclas.
+    /// Sin `store.email`: `AccessDenied`, el ancla sobrevive y la cuenta sigue
+    /// encendida, con su clave en el llavero.
+    #[tokio::test]
+    async fn sin_store_email_apagar_la_cuenta_no_borra_las_anclas_smime() {
+        let mut api = api_with_anchor(
+            "api-apagar-neg",
+            vec![account("cuenta", false)],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+
+        let result = call_unit(&client, "SetStoreEnabled", &("cuenta", false)).await;
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(
+            anchors_on_bus(&client).await.len(),
+            1,
+            "el ancla tenía que sobrevivir a un apagado negado"
+        );
+        assert_ne!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert!(
+            !api.keys.state().keys.is_empty(),
+            "la clave del llavero no se podía borrar"
+        );
+    }
+
+    /// Fail-closed: con el servicio de permisos roto para `store.email`, vaciar y
+    /// apagar contestan `AccessDenied` y el ancla sobrevive.
+    #[tokio::test]
+    async fn con_el_servicio_de_permisos_roto_vaciar_y_apagar_fallan_cerrado() {
+        let mut api = api_with_anchor(
+            "api-reset-roto",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        api.access.permissions.set_for(EMAIL_RESOURCE, Answer::Fail);
+        let (client, _service) = api.client(":1.7").await;
+
+        assert_eq!(
+            error_name(&call_unit(&client, "ClearStore", &("cuenta",)).await),
+            ACCESS_DENIED
+        );
+        assert_eq!(
+            error_name(&call_unit(&client, "SetStoreEnabled", &("cuenta", false)).await),
+            ACCESS_DENIED
+        );
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+        assert_ne!(status(&client).await["accounts"][0]["state"], "disabled");
+    }
+
+    /// Con `store.email` concedido, vaciar procede: la base se rehace vacía y las
+    /// anclas se van (es lo que se pide al vaciar).
+    #[tokio::test]
+    async fn con_store_email_vaciar_la_base_procede_y_rehace_las_anclas() {
+        let mut api = api_with_anchor(
+            "api-vaciar-ok",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+
+        call_unit(&client, "ClearStore", &("cuenta",))
+            .await
+            .unwrap();
+        assert!(anchors_on_bus(&client).await.is_empty());
+    }
+
+    /// Con `store.email` concedido, apagar procede: la cuenta queda deshabilitada
+    /// y la clave del llavero se borra.
+    #[tokio::test]
+    async fn con_store_email_apagar_la_cuenta_procede() {
+        let mut api = api_with_anchor(
+            "api-apagar-ok",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        call_unit(&client, "SetStoreEnabled", &("cuenta", false))
+            .await
+            .unwrap();
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert!(api.keys.state().keys.is_empty());
+    }
+
+    /// Encender **no** pide `store.email`: crea una base vacía nueva, sin anclas
+    /// que perder. Guarda de no-regresión: con el permiso negado, encender anda.
+    #[tokio::test]
+    async fn encender_la_cuenta_no_pide_store_email() {
+        let mut api = Api::new("api-encender", vec![account("cuenta", false)], Answer::Deny).await;
+        api.manager.set_enabled("cuenta", false).await.unwrap();
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+
+        call_unit(&client, "SetStoreEnabled", &("cuenta", true))
+            .await
+            .unwrap();
+        assert_ne!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert_eq!(
+            api.access.permissions.calls(),
+            0,
+            "encender no tenía que preguntar ningún permiso"
+        );
+    }
+
+    /// Una cuenta sin área de correo no tiene anclas que proteger: vaciar y apagar
+    /// proceden aunque `store.email` esté negado (y ni se pregunta).
+    #[tokio::test]
+    async fn una_cuenta_sin_correo_vacia_y_apaga_sin_pedir_store_email() {
+        let mut api = Api::new(
+            "api-sin-correo",
+            vec![contacts_only("cuenta")],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        call_unit(&client, "ClearStore", &("cuenta",))
+            .await
+            .unwrap();
+        api.access.clock.advance(access::ACCOUNT_FLOOR);
+        call_unit(&client, "SetStoreEnabled", &("cuenta", false))
+            .await
+            .unwrap();
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert_eq!(api.access.permissions.calls(), 0);
+    }
+
     /// Una cuenta con barra o que no está: `InvalidArgs`. Un DER que no es un
     /// certificado: error. Y nada se guarda.
     #[tokio::test]
