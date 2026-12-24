@@ -126,14 +126,44 @@ pub(crate) fn is_trusted<'a>(
     anchors: &[TrustAnchor],
     now_unix: u64,
 ) -> bool {
+    trust_path(leaf, embedded, anchors, now_unix).0
+}
+
+/// Como [`is_trusted`], pero cuando la confianza cierra devuelve además el **emisor
+/// directo de la hoja** (el certificado inmediatamente arriba de la hoja en el camino de
+/// confianza que de verdad se validó: un intermedio embebido o un ancla). Es la única
+/// fuente de verdad del emisor —no se re-deriva por fuera, para no elegir un emisor
+/// distinto al que usó la cadena ante cross-signs— y la consume la verificación de
+/// revocación (vasak-accounts#193): la CRL sólo se honra si está firmada por **este**
+/// emisor. `None` si la confianza no cierra (mismo contrato fail-safe que `is_trusted`).
+pub(super) fn trusted_leaf_issuer<'a>(
+    leaf: &'a Certificate,
+    embedded: &'a [Certificate],
+    anchors: &[TrustAnchor],
+    now_unix: u64,
+) -> Option<Certificate> {
+    trust_path(leaf, embedded, anchors, now_unix).1
+}
+
+/// Núcleo compartido por [`is_trusted`] y [`trusted_leaf_issuer`]. El `bool` es idéntico
+/// al que `is_trusted` devolvía siempre (depende sólo de si el camino cerró); el
+/// `Option<Certificate>` es el emisor directo de la hoja, presente **si y sólo si** el
+/// camino cerró. Mantenerlos atados a un único recorrido garantiza que el emisor sea el
+/// del camino validado, no uno re-derivado.
+fn trust_path<'a>(
+    leaf: &'a Certificate,
+    embedded: &'a [Certificate],
+    anchors: &[TrustAnchor],
+    now_unix: u64,
+) -> (bool, Option<Certificate>) {
     // Fail-safe: sin anclas configuradas, nunca «válido». Es el caso por omisión.
     if anchors.is_empty() {
-        return false;
+        return (false, None);
     }
     // La hoja tiene que ser una entidad final aceptable para correo (EKU
     // emailProtection, keyUsage, vigencia, clave sólida, sin críticas desconocidas).
     if !leaf_is_acceptable(leaf, now_unix) {
-        return false;
+        return (false, None);
     }
     // Buscar un camino de confianza hoja → intermedios embebidos → ancla, probando
     // TODOS los emisores que casan en cada eslabón (backtracking, #196) y sin contar los
@@ -148,7 +178,10 @@ pub(crate) fn is_trusted<'a>(
         .iter()
         .map(|cert| (cert, cert.tbs_certificate.subject.to_der().ok()))
         .collect();
-    find_trust_path(
+    // El emisor directo de la hoja: lo setea `find_trust_path` **sólo** en el nivel de la
+    // hoja (`depth == 0`) cuando un camino cierra, con el certificado que emitió la hoja.
+    let mut leaf_issuer: Option<Certificate> = None;
+    let closed = find_trust_path(
         &mut chain,
         0,
         &candidates,
@@ -156,7 +189,13 @@ pub(crate) fn is_trusted<'a>(
         now_unix,
         0,
         &mut budget,
-    )
+        &mut leaf_issuer,
+    );
+    if closed {
+        (true, leaf_issuer)
+    } else {
+        (false, None)
+    }
 }
 
 /// Búsqueda con backtracking de un camino de confianza desde el tope de `chain` hasta un
@@ -176,6 +215,7 @@ fn find_trust_path<'a>(
     now_unix: u64,
     depth: usize,
     budget: &mut usize,
+    leaf_issuer: &mut Option<Certificate>,
 ) -> bool {
     if depth > MAX_CHAIN_DEPTH {
         return false;
@@ -203,6 +243,12 @@ fn find_trust_path<'a>(
             && ca_is_acceptable(&anchor.cert, now_unix, intermediates_below)
             && name_constraints_allow(&anchor.cert, chain.as_slice())
         {
+            // Si `current` es la hoja (`depth == 0`), el ancla la emitió directamente: es
+            // su emisor directo. En niveles más arriba no se toca (el emisor de la hoja
+            // ya es un intermedio colocado abajo). vasak-accounts#193.
+            if depth == 0 {
+                *leaf_issuer = Some(anchor.cert.clone());
+            }
             return true;
         }
     }
@@ -252,9 +298,16 @@ fn find_trust_path<'a>(
             now_unix,
             depth + 1,
             budget,
+            leaf_issuer,
         );
         chain.pop();
         if closed {
+            // Si `parent` es el emisor de la hoja (lo acabamos de apilar sobre ella en el
+            // nivel `depth == 0`) y el camino cerró más arriba, `parent` es su emisor
+            // directo. Sólo el nivel de la hoja lo registra. vasak-accounts#193.
+            if depth == 0 {
+                *leaf_issuer = Some(parent.clone());
+            }
             return true;
         }
     }
@@ -968,12 +1021,28 @@ fn verify_cert_signature(child: &Certificate, issuer: &Certificate) -> bool {
     let Ok(spki_der) = issuer.tbs_certificate.subject_public_key_info.to_der() else {
         return false;
     };
+    verify_der_signature(&spki_der, &tbs_der, alg, signature)
+}
 
+/// Verifica una firma DER (`signature`) sobre `tbs_der` con la clave pública del emisor
+/// (`spki_der`, un `SubjectPublicKeyInfo` en DER) según el OID de algoritmo `alg`. Es el
+/// **único** punto de verificación criptográfica del motor: lo comparten la firma de un
+/// certificado ([`verify_cert_signature`]) y la de una CRL (módulo [`super::revocation`],
+/// vasak-accounts#193), para que haya un solo dispatch auditado por OID. Rechaza algoritmos
+/// débiles o no soportados (SHA-1, MD5, RSASSA-PSS, ECDSA P-384/512) devolviendo `false`
+/// —nunca cae a SHA-256 por omisión—. El llamador es responsable de exigir que el OID de
+/// afuera coincida con el de adentro de la estructura firmada (consistencia), antes de llamar.
+pub(super) fn verify_der_signature(
+    spki_der: &[u8],
+    tbs_der: &[u8],
+    alg: ObjectIdentifier,
+    signature: &[u8],
+) -> bool {
     match alg {
-        SHA_256_WITH_RSA_ENCRYPTION => rsa_pkcs1_verify::<Sha256>(&spki_der, &tbs_der, signature),
-        SHA_384_WITH_RSA_ENCRYPTION => rsa_pkcs1_verify::<Sha384>(&spki_der, &tbs_der, signature),
-        SHA_512_WITH_RSA_ENCRYPTION => rsa_pkcs1_verify::<Sha512>(&spki_der, &tbs_der, signature),
-        ECDSA_WITH_SHA_256 => ecdsa_p256_verify(&spki_der, &tbs_der, signature),
+        SHA_256_WITH_RSA_ENCRYPTION => rsa_pkcs1_verify::<Sha256>(spki_der, tbs_der, signature),
+        SHA_384_WITH_RSA_ENCRYPTION => rsa_pkcs1_verify::<Sha384>(spki_der, tbs_der, signature),
+        SHA_512_WITH_RSA_ENCRYPTION => rsa_pkcs1_verify::<Sha512>(spki_der, tbs_der, signature),
+        ECDSA_WITH_SHA_256 => ecdsa_p256_verify(spki_der, tbs_der, signature),
         // SHA-1, MD5, RSASSA-PSS, ECDSA P-384/512 y demás: no soportados → no confiable.
         _ => false,
     }
