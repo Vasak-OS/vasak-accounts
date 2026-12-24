@@ -4905,4 +4905,77 @@ mod tests {
             .unwrap();
         assert!(changes.try_recv().is_err(), "sin cambios, sin aviso");
     }
+
+    // ── La carrera del gate de store.email (vasak-accounts#198) ─────────────
+
+    /// Una cuenta con la capability dada, ya listada y con su base abierta.
+    async fn listed_with(label: &str, capabilities: &[&str]) -> Fixture {
+        let f = Fixture::new(label);
+        f.list(AccountListing::Listed(vec![account(
+            "cuenta",
+            capabilities,
+        )]))
+        .await;
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+        f
+    }
+
+    #[tokio::test]
+    async fn vaciar_una_cuenta_con_correo_sin_permiso_se_rechaza_y_no_toca_la_base() {
+        let f = listed_with("carrera-clear", &["email"]).await;
+        let key = f.key("cuenta").unwrap();
+
+        let result = f.manager.clear("cuenta", false).await;
+
+        assert!(matches!(result, Err(StoreError::PermissionRequired)));
+        assert!(
+            f.paths("cuenta").dir.exists(),
+            "la base no se tenía que tocar"
+        );
+        assert_eq!(f.key("cuenta").unwrap(), key, "ni la clave");
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+    }
+
+    #[tokio::test]
+    async fn apagar_una_cuenta_con_correo_sin_permiso_se_rechaza_y_no_guarda_nada() {
+        let f = listed_with("carrera-apagar", &["email"]).await;
+
+        let result = f.manager.set_enabled("cuenta", false, false).await;
+
+        assert!(matches!(result, Err(StoreError::PermissionRequired)));
+        assert!(
+            f.settings().is_enabled("cuenta"),
+            "no se tenía que guardar enabled=false"
+        );
+        assert!(
+            f.paths("cuenta").dir.exists(),
+            "la base no se tenía que tocar"
+        );
+        assert!(f.key("cuenta").is_some());
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+    }
+
+    #[tokio::test]
+    async fn vaciar_y_apagar_una_cuenta_sin_correo_procede_sin_permiso() {
+        let f = listed_with("sin-correo", &["contacts", "calendar"]).await;
+
+        f.manager.clear("cuenta", false).await.unwrap();
+        f.manager.set_enabled("cuenta", false, false).await.unwrap();
+
+        assert!(!f.settings().is_enabled("cuenta"));
+        assert!(!f.paths("cuenta").dir.exists());
+        assert_eq!(f.state("cuenta").await, StoreState::Disabled);
+    }
+
+    #[tokio::test]
+    async fn vaciar_y_apagar_una_cuenta_con_correo_procede_con_el_permiso() {
+        let f = listed_with("con-permiso", &["email"]).await;
+
+        f.manager.clear("cuenta", true).await.unwrap();
+        f.manager.set_enabled("cuenta", false, true).await.unwrap();
+
+        assert!(!f.settings().is_enabled("cuenta"));
+        assert!(!f.paths("cuenta").dir.exists());
+        assert_eq!(f.state("cuenta").await, StoreState::Disabled);
+    }
 }
