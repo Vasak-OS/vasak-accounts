@@ -51,6 +51,7 @@ use crate::message::{
     as_latin1, from_latin1, parse_content_type, parse_sender, split_headers, split_parts,
 };
 
+mod revocation;
 mod trust;
 pub use trust::TrustAnchor;
 
@@ -86,9 +87,14 @@ const SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.
 /// que no venía ni firmado ni cifrado.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SmimeStatus {
-    /// La firma pasó la **validación de confianza X.509** (cadena hasta una CA,
-    /// vigencia, revocación). Hoy **siempre `false`**: esa validación es un
-    /// follow-up. Hasta entonces un correo firmado se ve «firmado, no verificado».
+    /// La firma pasó la **validación de confianza X.509**: la cadena de la hoja cierra
+    /// hasta un ancla configurada, con vigencia, uso de clave, EKU `emailProtection` y
+    /// binding del `From` por un SAN rfc822; y —cuando hay una CRL fresca, en alcance y
+    /// firmada por el emisor disponible en el momento de la bajada— la hoja **no figura
+    /// revocada** (vasak-accounts#193). **No es una garantía en tiempo real:** la ausencia
+    /// de una CRL no degrada el veredicto (best-effort, nunca «roto»), y una revocación
+    /// posterior a la bajada no se detecta hasta re-sincronizar. Sin anclas (el caso por
+    /// omisión, fail-safe) nunca es `true`: el correo se ve «firmado, no verificado».
     pub valid: bool,
     /// El firmante (el correo del certificado) cuando la firma criptográfica, el
     /// digest y el binding al `From` cerraron, aunque todavía no se valide la
@@ -125,8 +131,11 @@ pub enum Verification {
     /// Firmado **y de confianza**: además de la firma + digest + binding, la cadena de
     /// la hoja cerró hasta un ancla de confianza configurada, con vigencia, uso de
     /// clave, EKU `emailProtection` y binding por SAN rfc822 en orden (ver
-    /// [`trust`]). Trae el firmante. Es lo único que habilita «válido» (`valid=true`).
-    /// No cubre revocación (follow-up): el flag no promete «no revocado».
+    /// [`trust`]), y **no se encontró revocada** por ninguna CRL cacheada en alcance y
+    /// firmada por su emisor directo (ver [`revocation`]; una hoja que sí figura revocada
+    /// baja a [`SignedUntrusted`]). Trae el firmante. Es lo único que habilita «válido»
+    /// (`valid=true`). La revocación es **best-effort**: la ausencia de una CRL no impide
+    /// este veredicto, así que el flag no promete «no revocado» en tiempo real.
     SignedTrusted(String),
     /// Firmado pero la firma no se pudo comprobar (rota, digest que no coincide,
     /// firmante que no liga al `From`). El motivo es para el diario.
@@ -334,14 +343,28 @@ pub fn verify_message(raw: &[u8]) -> Verification {
 /// equivale a [`verify_message`]: nunca «válido».
 pub fn verify_message_trusted(raw: &[u8], anchors: &[TrustAnchor]) -> Verification {
     let from = message_from(raw);
-    verify_message_with_from_trusted(raw, &from, anchors)
+    verify_message_with_from_trusted_crls(raw, &from, anchors, &[])
+}
+
+/// Como [`verify_message_trusted`], pero además con las **CRLs cacheadas** del emisor para
+/// chequear revocación (vasak-accounts#193): una hoja de confianza cuyo serial figure en
+/// una CRL en alcance y firmada por su emisor directo baja a `SignedUntrusted`. Con `&[]`
+/// (sin CRLs) equivale a [`verify_message_trusted`]: la revocación queda inerte, nunca
+/// degrada. La revocación sólo puede **restar** confianza, nunca sumarla.
+pub fn verify_message_trusted_crls(
+    raw: &[u8],
+    anchors: &[TrustAnchor],
+    crls: &[&[u8]],
+) -> Verification {
+    let from = message_from(raw);
+    verify_message_with_from_trusted_crls(raw, &from, anchors, crls)
 }
 
 /// Como [`verify_message`], pero el `From` para ligar el firmante se pasa aparte:
 /// al descifrar un sign-then-encrypt, el contenido firmado no trae `From` (está en
 /// el sobre de afuera), así que se liga contra ése.
 pub fn verify_message_with_from(raw: &[u8], from: &str) -> Verification {
-    verify_message_with_from_trusted(raw, from, &[])
+    verify_message_with_from_trusted_crls(raw, from, &[], &[])
 }
 
 /// Como [`verify_message_with_from`], pero con las anclas de confianza S/MIME para
@@ -350,6 +373,18 @@ pub fn verify_message_with_from_trusted(
     raw: &[u8],
     from: &str,
     anchors: &[TrustAnchor],
+) -> Verification {
+    verify_message_with_from_trusted_crls(raw, from, anchors, &[])
+}
+
+/// Como [`verify_message_with_from_trusted`], pero con las **CRLs cacheadas** del emisor
+/// (vasak-accounts#193). La revocación corre **sólo** si la cadena ya cerró en
+/// `SignedTrusted`, y sólo puede degradar a `SignedUntrusted`; `crls` vacío la deja inerte.
+pub fn verify_message_with_from_trusted_crls(
+    raw: &[u8],
+    from: &str,
+    anchors: &[TrustAnchor],
+    crls: &[&[u8]],
 ) -> Verification {
     let view = as_latin1(raw);
     let (headers, body) = split_headers(&view);
@@ -389,7 +424,7 @@ pub fn verify_message_with_from_trusted(
                 Some(der) => der,
                 None => return Verification::Unverified("firma pkcs7 ilegible".into()),
             };
-            verify_signed_data(&signature_der, Some(&signed_content), from, anchors)
+            verify_signed_data(&signature_der, Some(&signed_content), from, anchors, crls)
         }
         "application/pkcs7-mime" | "application/x-pkcs7-mime" => {
             // Opaque: el cuerpo base64 es el `ContentInfo`. El tipo real lo dice
@@ -400,7 +435,9 @@ pub fn verify_message_with_from_trusted(
                 Err(_) => return Verification::Unverified("pkcs7-mime base64 ilegible".into()),
             };
             match ContentInfo::from_der(&der).map(|ci| ci.content_type) {
-                Ok(oid) if oid == ID_SIGNED_DATA => verify_signed_data(&der, None, from, anchors),
+                Ok(oid) if oid == ID_SIGNED_DATA => {
+                    verify_signed_data(&der, None, from, anchors, crls)
+                }
                 Ok(oid) if oid == ID_ENVELOPED_DATA => Verification::NotSigned,
                 Ok(_) => Verification::NotSigned,
                 Err(e) => Verification::Unverified(format!("pkcs7-mime ilegible: {e}")),
@@ -561,6 +598,7 @@ fn verify_signed_data(
     external: Option<&[u8]>,
     from: &str,
     anchors: &[TrustAnchor],
+    crls: &[&[u8]],
 ) -> Verification {
     let ci = match ContentInfo::from_der(der) {
         Ok(ci) => ci,
@@ -647,10 +685,19 @@ fn verify_signed_data(
     // en «firmado, no verificado». Ver el módulo [`trust`].
     let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
     let embedded = embedded_certificates(&sd);
-    if trust::binds_via_san_rfc822(&cert, from)
-        && trust::is_trusted(&cert, &embedded, anchors, now_unix)
-    {
-        return Verification::SignedTrusted(from.to_string());
+    if trust::binds_via_san_rfc822(&cert, from) {
+        if let Some(issuer) = trust::trusted_leaf_issuer(&cert, &embedded, anchors, now_unix) {
+            // La confianza X.509 cerró. Última sub-etapa (vasak-accounts#193): revocación.
+            // Sólo puede **restar**: si una CRL cacheada, en alcance y firmada por el
+            // emisor directo de la hoja, lista su serial, se degrada a «firmado, no
+            // verificado». Cualquier otra cosa (sin CRLs, caché vacía, CRL vieja sin el
+            // serial, fuera de alcance) deja el veredicto como está (decisión #2: nunca
+            // «roto»). Con `crls` vacío la revocación es inerte. Ver [`revocation`].
+            if revocation::leaf_is_revoked(&cert, &issuer, crls, now_unix) {
+                return Verification::SignedUntrusted(from.to_string());
+            }
+            return Verification::SignedTrusted(from.to_string());
+        }
     }
     Verification::SignedUntrusted(from.to_string())
 }
@@ -1049,6 +1096,8 @@ mod detached_content_tests;
 mod edge_cases;
 #[cfg(test)]
 mod leaf_not_after_tests;
+#[cfg(test)]
+mod revocation_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
