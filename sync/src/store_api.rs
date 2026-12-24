@@ -640,8 +640,15 @@ impl<K: KeySource> StoreApi<K> {
     /// Enciende o apaga la base de una cuenta. Apagarla la borra: la clave del
     /// llavero primero, después los archivos.
     ///
+    /// **Apagar una cuenta con correo pide el permiso `store.email` de quien
+    /// llama** (ver [`Self::authorize_store_reset`]): borrar la base se lleva las
+    /// anclas de confianza S/MIME, que gobiernan qué firma es «válida»
+    /// (`vasak-accounts#198`). Encender no pide ese permiso: crea una base vacía
+    /// nueva, sin anclas que perder.
+    ///
     /// Sólo para una cuenta del último `ListAccounts` bueno; con otra —o antes
-    /// del primero— contesta `InvalidArgs`. Con el límite por llamante.
+    /// del primero— contesta `InvalidArgs`. Con el límite por llamante, y sin
+    /// permiso `AccessDenied` sin tocar la base.
     async fn set_store_enabled(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -655,6 +662,13 @@ impl<K: KeySource> StoreApi<K> {
             ControlAction::Disable
         };
         self.admit_control(&header, &account_id, action).await?;
+        // Apagar borra la base de la cuenta y, con ella, las anclas de confianza
+        // S/MIME: pide `store.email` si la cuenta tiene correo
+        // (`vasak-accounts#198`). Encender crea una base vacía nueva, sin anclas
+        // que perder, así que no pide nada.
+        if !enabled {
+            self.authorize_store_reset(&header, &account_id).await?;
+        }
         let result = self.manager.set_enabled(&account_id, enabled).await;
         let _ = Self::status_changed(&emitter).await;
         result.map_err(to_fdo)
@@ -835,8 +849,13 @@ impl<K: KeySource> StoreApi<K> {
     /// hay cómo. Sale un `Changed` por área encendida: lo que alguien tenía
     /// leído ya no está.
     ///
+    /// **En una cuenta con correo pide el permiso `store.email` de quien llama**
+    /// (ver [`Self::authorize_store_reset`]): rehacer la base vacía se lleva las
+    /// anclas de confianza S/MIME, que no vuelven con el resync y gobiernan qué
+    /// firma es «válida» (`vasak-accounts#198`).
+    ///
     /// Sólo para una cuenta del último `ListAccounts` bueno. Con el límite por
-    /// llamante.
+    /// llamante, y sin permiso `AccessDenied` sin tocar la base.
     async fn clear_store(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -845,6 +864,10 @@ impl<K: KeySource> StoreApi<K> {
     ) -> zbus::fdo::Result<()> {
         self.admit_control(&header, &account_id, ControlAction::Clear)
             .await?;
+        // Vaciar rehace la base vacía y, con ella, borra las anclas de confianza
+        // S/MIME: pide `store.email` si la cuenta tiene correo
+        // (`vasak-accounts#198`).
+        self.authorize_store_reset(&header, &account_id).await?;
         let result = self.manager.clear(&account_id).await;
         if result.is_ok() {
             self.manager.announce_cleared(&account_id).await;
@@ -2185,6 +2208,49 @@ impl<K: KeySource> StoreApi<K> {
         self.authorize(header, EMAIL_INTERACTIONS_RESOURCE, &account.display_name)
             .await?;
         Ok(())
+    }
+
+    /// El permiso `store.email` de quien llama antes de un reset que **destruye
+    /// las anclas de confianza S/MIME** de una cuenta: `ClearStore` y
+    /// `SetStoreEnabled(false)` rehacen la base por-cuenta vacía, y con ella se
+    /// pierde la tabla de anclas (`vasak-accounts#198`, sale de `vasak-mail#100`).
+    ///
+    /// Esas anclas gobiernan qué firma se cree «válida»; borrarlas no puede pedir
+    /// menos que cambiarlas (`Add`/`RemoveSmimeTrustAnchor` y `SetTrustedAuthservId`
+    /// ya piden `store.email`). Sin este gate cualquier proceso del bus de sesión
+    /// las borraba pasando sólo `admit_control` (cuenta + límite). La dirección es
+    /// fail-safe —perder anclas sólo **reduce** la confianza, nunca fabrica un
+    /// `valid` falso—, pero es pérdida de configuración no recuperable por resync,
+    /// así que se protege con el mismo permiso que leer el correo.
+    ///
+    /// **Una cuenta sin área de correo no tiene anclas que proteger** (sólo se
+    /// agregan a cuentas con correo, ver [`Self::add_smime_trust_anchor`]): no se
+    /// pide permiso, para no romper el reset de una cuenta de sólo contactos o
+    /// calendario. La cuenta ya se validó en `admit_control`, así que un
+    /// `area_account(EMAIL_AREA)` que falla es «conocida y sin correo», no un
+    /// argumento inválido; cualquier otro error del almacén falla cerrado.
+    ///
+    /// Fail-closed: se llama **después** de `admit_control` —igual que el permiso
+    /// de área en `RequestSync`—, y un error del servicio de permisos cuenta como
+    /// negado (ver [`Self::authorize`]). Se pide **sin encender el área** (no es
+    /// una orden de bajar correo), por eso `authorize` directo.
+    async fn authorize_store_reset(
+        &self,
+        header: &Header<'_>,
+        account_id: &str,
+    ) -> zbus::fdo::Result<()> {
+        match self.manager.area_account(EMAIL_AREA, account_id).await {
+            Ok(account) => {
+                self.authorize(header, EMAIL_RESOURCE, &account.display_name)
+                    .await
+            }
+            // Conocida (ya pasó `admit_control`) y sin área de correo: no hay
+            // anclas S/MIME que un reset pueda destruir.
+            Err(StoreError::UnknownAccount(_) | StoreError::InvalidAccountId(_)) => Ok(()),
+            // Cualquier otro error del almacén: no se pudo descartar que haya
+            // anclas, así que falla cerrado.
+            Err(other) => Err(to_fdo(other)),
+        }
     }
 
     /// Le pide una vuelta ya a la sincronización de un área.
