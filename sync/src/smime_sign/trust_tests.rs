@@ -911,3 +911,150 @@ fn un_dns_con_doble_punto_final_no_evade_un_excluido() {
         &[fixture!("ca-nc-dns-doble-punto.der")]
     ));
 }
+
+// ── Residuos de Name Constraints (vasak-accounts#203) ──
+
+// Base de subtree con un único punto final de FQDN: casa igual que sin el punto. Antes la
+// raíz entera fallaba cerrado (sobre-rechazo) y la hoja legítima no cerraba.
+
+#[test]
+fn un_permitido_rfc822_host_con_punto_final_admite_a_la_hoja_dentro() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-email-host-punto-final.p12"),
+        &[fixture!("ca-nc-permit-email-host-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_permitido_rfc822_con_punto_inicial_y_final_admite_a_la_hoja_dentro() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-email-dominio-punto-final.p12"),
+        &[fixture!("ca-nc-permit-email-dominio-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_permitido_rfc822_mailbox_con_punto_final_admite_a_la_hoja_dentro() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-mailbox-punto-final.p12"),
+        &[fixture!("ca-nc-permit-mailbox-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_permitido_dns_con_punto_final_admite_a_la_hoja_dentro() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-dns-punto-final.p12"),
+        &[fixture!("ca-nc-permit-dns-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_permitido_dns_con_punto_inicial_y_final_admite_a_la_hoja_dentro() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-dns-dominio-punto-final.p12"),
+        &[fixture!("ca-nc-permit-dns-dominio-punto-final.der")]
+    ));
+}
+
+// Excluido con punto final: la exclusión SIGUE mordiendo tras normalizar (anti fail-open), y es
+// selectiva: la hoja ajena bajo la misma raíz cierra, así que no es un rechazo en bloque.
+
+#[test]
+fn un_excluido_rfc822_host_con_punto_final_sigue_excluyendo_a_la_hoja_excluida() {
+    assert!(!closes(
+        fixture!("hoja-nc-excl-email-host-punto-final-excluida.p12"),
+        &[fixture!("ca-nc-excl-email-host-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_excluido_rfc822_host_con_punto_final_deja_pasar_a_la_hoja_ajena() {
+    assert!(closes(
+        fixture!("hoja-nc-excl-email-host-punto-final-ajena.p12"),
+        &[fixture!("ca-nc-excl-email-host-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_excluido_rfc822_con_punto_inicial_con_punto_final_sigue_excluyendo_a_la_hoja_excluida() {
+    assert!(!closes(
+        fixture!("hoja-nc-excl-email-dominio-punto-final-excluida.p12"),
+        &[fixture!("ca-nc-excl-email-dominio-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_excluido_rfc822_con_punto_inicial_con_punto_final_deja_pasar_a_la_hoja_ajena() {
+    assert!(closes(
+        fixture!("hoja-nc-excl-email-dominio-punto-final-ajena.p12"),
+        &[fixture!("ca-nc-excl-email-dominio-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_excluido_dns_con_punto_final_sigue_excluyendo_a_la_hoja_excluida() {
+    assert!(!closes(
+        fixture!("hoja-nc-excl-dns-punto-final-excluida.p12"),
+        &[fixture!("ca-nc-excl-dns-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_excluido_dns_con_punto_final_deja_pasar_a_la_hoja_ajena() {
+    assert!(closes(
+        fixture!("hoja-nc-excl-dns-punto-final-ajena.p12"),
+        &[fixture!("ca-nc-excl-dns-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_excluido_dns_con_punto_inicial_con_punto_final_sigue_excluyendo_a_la_hoja_excluida() {
+    assert!(!closes(
+        fixture!("hoja-nc-excl-dns-dominio-punto-final-excluida.p12"),
+        &[fixture!("ca-nc-excl-dns-dominio-punto-final.der")]
+    ));
+}
+
+#[test]
+fn un_excluido_dns_con_punto_inicial_con_punto_final_deja_pasar_a_la_hoja_ajena() {
+    assert!(closes(
+        fixture!("hoja-nc-excl-dns-dominio-punto-final-ajena.p12"),
+        &[fixture!("ca-nc-excl-dns-dominio-punto-final.der")]
+    ));
+}
+
+// directoryName: forma no soportada a propósito. Hace fallar cerrado la nameConstraints ENTERA
+// aunque el lado rfc822 por sí solo admitiría a la hoja (los controles sin directoryName cierran).
+
+#[test]
+fn una_hoja_que_cerraria_por_su_correo_no_cierra_si_hay_un_excluido_directoryname() {
+    assert!(!closes(
+        fixture!("hoja-nc-excl-directoryname.p12"),
+        &[fixture!("ca-nc-excl-directoryname.der")]
+    ));
+}
+
+#[test]
+fn el_mismo_excluido_rfc822_sin_directoryname_deja_cerrar_a_la_hoja_control() {
+    assert!(closes(
+        fixture!("hoja-nc-excl-sin-directoryname.p12"),
+        &[fixture!("ca-nc-excl-sin-directoryname.der")]
+    ));
+}
+
+#[test]
+fn una_hoja_que_cerraria_por_su_correo_no_cierra_si_hay_un_permitido_directoryname() {
+    assert!(!closes(
+        fixture!("hoja-nc-permit-directoryname.p12"),
+        &[fixture!("ca-nc-permit-directoryname.der")]
+    ));
+}
+
+#[test]
+fn el_mismo_permitido_rfc822_sin_directoryname_deja_cerrar_a_la_hoja_control() {
+    assert!(closes(
+        fixture!("hoja-nc-permit-sin-directoryname.p12"),
+        &[fixture!("ca-nc-permit-sin-directoryname.der")]
+    ));
+}
