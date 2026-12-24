@@ -665,13 +665,19 @@ impl<K: KeySource> StoreApi<K> {
         // Apagar borra la base de la cuenta y, con ella, las anclas de confianza
         // S/MIME: pide `store.email` si la cuenta tiene correo
         // (`vasak-accounts#198`). Encender crea una base vacía nueva, sin anclas
-        // que perder, así que no pide nada.
-        if !enabled {
-            self.authorize_store_reset(&header, &account_id).await?;
-        }
-        let result = self.manager.set_enabled(&account_id, enabled).await;
+        // que perder, así que no pide nada (y pasa `true`: no hay nada que
+        // revalidar bajo la cerradura).
+        let email_authorized = if enabled {
+            true
+        } else {
+            self.authorize_store_reset(&header, &account_id).await?
+        };
+        let result = self
+            .manager
+            .set_enabled(&account_id, enabled, email_authorized)
+            .await;
         let _ = Self::status_changed(&emitter).await;
-        result.map_err(to_fdo)
+        result.map_err(reset_error)
     }
 
     /// El `authserv-id` de **confianza** de una cuenta: el que estampa su
@@ -866,9 +872,10 @@ impl<K: KeySource> StoreApi<K> {
             .await?;
         // Vaciar rehace la base vacía y, con ella, borra las anclas de confianza
         // S/MIME: pide `store.email` si la cuenta tiene correo
-        // (`vasak-accounts#198`).
-        self.authorize_store_reset(&header, &account_id).await?;
-        let result = self.manager.clear(&account_id).await;
+        // (`vasak-accounts#198`). El almacén revalida ese «sin correo» bajo su
+        // cerradura antes de borrar nada.
+        let email_authorized = self.authorize_store_reset(&header, &account_id).await?;
+        let result = self.manager.clear(&account_id, email_authorized).await;
         if result.is_ok() {
             self.manager.announce_cleared(&account_id).await;
             for area in SYNCED_AREAS {
@@ -879,7 +886,7 @@ impl<K: KeySource> StoreApi<K> {
             }
         }
         let _ = Self::status_changed(&emitter).await;
-        result.map_err(to_fdo)
+        result.map_err(reset_error)
     }
 
     /// Pide que la base de una cuenta se ponga al día. Lo llama una aplicación
@@ -2240,19 +2247,28 @@ impl<K: KeySource> StoreApi<K> {
     /// de área en `RequestSync`—, y un error del servicio de permisos cuenta como
     /// negado (ver [`Self::authorize`]). Se pide **sin encender el área** (no es
     /// una orden de bajar correo), por eso `authorize` directo.
+    ///
+    /// Devuelve si el permiso `store.email` se concedió (`true`) o si se salteó
+    /// por no tener correo (`false`). Ese valor viaja a `clear`/`set_enabled`,
+    /// que **revalidan bajo la cerradura del almacén**: la decisión «sin correo»
+    /// se toma acá, afuera de esa cerradura, así que entre este chequeo y el
+    /// borrado un `ListAccounts` podría sumarle correo a la cuenta; con `false`,
+    /// el almacén rechaza el reset si la cuenta ya tiene correo
+    /// (`StoreError::PermissionRequired` → `AccessDenied`).
     async fn authorize_store_reset(
         &self,
         header: &Header<'_>,
         account_id: &str,
-    ) -> zbus::fdo::Result<()> {
+    ) -> zbus::fdo::Result<bool> {
         match self.manager.area_account(EMAIL_AREA, account_id).await {
             Ok(account) => {
                 self.authorize(header, EMAIL_RESOURCE, &account.display_name)
-                    .await
+                    .await?;
+                Ok(true)
             }
             // Conocida (ya pasó `admit_control`) y sin área de correo: no hay
-            // anclas S/MIME que un reset pueda destruir.
-            Err(StoreError::UnknownAccount(_) | StoreError::InvalidAccountId(_)) => Ok(()),
+            // anclas S/MIME que un reset pueda destruir. El almacén revalida.
+            Err(StoreError::UnknownAccount(_) | StoreError::InvalidAccountId(_)) => Ok(false),
             // Cualquier otro error del almacén: no se pudo descartar que haya
             // anclas, así que falla cerrado.
             Err(other) => Err(to_fdo(other)),
@@ -3145,6 +3161,18 @@ fn to_fdo(error: StoreError) -> zbus::fdo::Error {
             tracing::warn!("un comando del almacén falló: {other}");
             zbus::fdo::Error::Failed(other.public_detail().into())
         }
+    }
+}
+
+/// El error de un reset (`ClearStore`, `SetStoreEnabled`): como [`to_fdo`], pero
+/// `PermissionRequired` —el almacén revalidó bajo su cerradura que la cuenta
+/// tiene correo y el reset no traía `store.email`— es `AccessDenied`, el mismo
+/// que habría dado `authorize_store_reset` si el correo hubiera estado al pedir
+/// el permiso (`vasak-accounts#198`).
+fn reset_error(error: StoreError) -> zbus::fdo::Error {
+    match error {
+        StoreError::PermissionRequired => denied(EMAIL_RESOURCE),
+        other => to_fdo(other),
     }
 }
 
@@ -5229,7 +5257,10 @@ mod tests {
     #[tokio::test]
     async fn encender_la_cuenta_no_pide_store_email() {
         let mut api = Api::new("api-encender", vec![account("cuenta", false)], Answer::Deny).await;
-        api.manager.set_enabled("cuenta", false).await.unwrap();
+        api.manager
+            .set_enabled("cuenta", false, true)
+            .await
+            .unwrap();
         let (client, _service) = api.client(":1.7").await;
         assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
 

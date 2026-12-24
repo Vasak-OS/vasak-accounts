@@ -95,6 +95,13 @@ pub enum StoreError {
     /// base: el alias `default` cambió, o el llavero es otro. La base no se
     /// rehace.
     CollectionChanged,
+    /// Un reset destructivo (`ClearStore`, `SetStoreEnabled(false)`) llegó sin
+    /// el permiso `store.email` y, bajo la cerradura del almacén, la cuenta
+    /// resultó tener correo: destruiría sus anclas S/MIME. Se rechaza sin tocar
+    /// la base (`vasak-accounts#198`). La exención por «sin correo» se decide
+    /// afuera de la cerradura, así que revalidarla acá cierra la carrera entre
+    /// ese chequeo y el borrado.
+    PermissionRequired,
 }
 
 impl std::fmt::Display for StoreError {
@@ -118,9 +125,13 @@ impl std::fmt::Display for StoreError {
             StoreError::Settings(d) => write!(f, "stores.json: {d}"),
             StoreError::UnknownAccount(id) => write!(f, "la cuenta «{id}» no tiene almacén"),
             StoreError::CollectionChanged => f.write_str(COLLECTION_CHANGED),
+            StoreError::PermissionRequired => f.write_str(PERMISSION_REQUIRED),
         }
     }
 }
+
+const PERMISSION_REQUIRED: &str = "vaciar o apagar una cuenta con correo necesita el permiso \
+                                   store.email: destruye sus anclas de confianza S/MIME";
 
 const COLLECTION_CHANGED: &str = "la colección del llavero no es en la que se guardó la clave \
                                   de esta base; no se rehace hasta que vuelva, o hasta vaciarla";
@@ -152,6 +163,7 @@ impl StoreError {
             StoreError::Settings(_) => "no se pudo leer lo decidido por cuenta (stores.json)",
             StoreError::UnknownAccount(_) => "la cuenta no tiene almacén",
             StoreError::CollectionChanged => COLLECTION_CHANGED,
+            StoreError::PermissionRequired => PERMISSION_REQUIRED,
         }
     }
 }
