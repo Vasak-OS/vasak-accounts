@@ -18,11 +18,16 @@
 //! (`sin_crls_el_veredicto_no_cambia`) sí corre idéntica contra el árbol anterior.
 
 use super::revocation::{evaluate_crl, leaf_is_revoked, CrlVerdict};
-use super::test_support::*;
+use super::test_support::{draft, sign, PASSWORD};
 use super::trust::TrustAnchor;
 use super::trust_tests::{anchors, chain_of, NOW};
-use super::*;
+use super::{
+    verify_message_trusted, verify_message_trusted_crls, verify_message_with_from_trusted,
+    verify_message_with_from_trusted_crls, Verification,
+};
 use crate::store::smime_key::parse_pkcs12;
+use der::Decode;
+use x509_cert::Certificate;
 
 macro_rules! fixture {
     ($name:literal) => {
@@ -143,9 +148,19 @@ fn una_crl_sha384_firmada_por_el_emisor_tambien_revoca() {
 }
 
 #[test]
-fn una_crl_de_solo_ca_firmada_por_el_emisor_que_lista_el_serial_igual_revoca() {
-    // El emisor autenticó esa revocación: el alcance sólo limita la AUSENCIA.
-    assert_eq!(eval(LEAF_A, ROOT, REVOKES_CA_ONLY), CrlVerdict::Revoked);
+fn una_crl_de_solo_ca_que_lista_el_serial_no_degrada_fuera_de_alcance() {
+    // RFC 5280 §6.3.3: una CRL que sólo cubre CAs no puede determinar el estado de una
+    // entidad final, para ningún fin (Revoked incluido): queda «no sé».
+    assert_eq!(eval(LEAF_A, ROOT, REVOKES_CA_ONLY), CrlVerdict::Unknown);
+}
+
+#[test]
+fn una_crl_particionada_por_motivos_que_lista_el_serial_sigue_revocando() {
+    // Asimetría tipo-vs-partición: el alcance por motivo es una partición, no una exclusión
+    // de tipo; un serial listado es una revocación auténtica. Sólo la AUSENCIA exige cobertura.
+    let mut spec = CrlSpec::new(vec![serial_a()]);
+    spec.extensions = vec![raw_extension("2.5.29.28", true, &IDP_ONLY_SOME_REASONS)];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Revoked);
 }
 
 // ── (c)/(d) Ausencia: sólo se cree desde una CRL fresca ────────────────
@@ -295,6 +310,9 @@ struct CrlSpec {
     /// `nextUpdate` en epoch; `None` = sin `nextUpdate` (es OPTIONAL).
     next_update: Option<u64>,
     extensions: Vec<x509_cert::ext::Extension>,
+    /// Extensiones de entrada (`crlEntryExtensions`) por serial: sólo la entrada de ese
+    /// serial las lleva.
+    entry_extensions: Vec<(Vec<u8>, x509_cert::ext::Extension)>,
     /// Algoritmo de afuera SHA-384 con la firma hecha con SHA-384, pero el del `tbs` dice
     /// SHA-256 (CRL mal formada: outer != inner).
     outer_sha384: bool,
@@ -307,6 +325,7 @@ impl CrlSpec {
             issuer_cn: None,
             next_update: Some(2_272_147_200), // 2042
             extensions: vec![],
+            entry_extensions: vec![],
             outer_sha384: false,
         }
     }
@@ -349,10 +368,18 @@ fn build_crl(spec: CrlSpec) -> Vec<u8> {
     let revoked: Vec<RevokedCert> = spec
         .serials
         .iter()
-        .map(|s| RevokedCert {
-            serial_number: SerialNumber::new(s).expect("serial"),
-            revocation_date: at(1_772_000_000),
-            crl_entry_extensions: None,
+        .map(|s| {
+            let exts: Vec<_> = spec
+                .entry_extensions
+                .iter()
+                .filter(|(serial, _)| serial == s)
+                .map(|(_, ext)| ext.clone())
+                .collect();
+            RevokedCert {
+                serial_number: SerialNumber::new(s).expect("serial"),
+                revocation_date: at(1_772_000_000),
+                crl_entry_extensions: (!exts.is_empty()).then_some(exts),
+            }
         })
         .collect();
     let issuer = match spec.issuer_cn {
@@ -385,6 +412,11 @@ fn build_crl(spec: CrlSpec) -> Vec<u8> {
     .to_der()
     .expect("crl")
 }
+
+/// OID inventado, ni crítico ni crítico-conocido: ninguna extensión que procesemos.
+const UNKNOWN_OID: &str = "1.2.3.4.5.6.7";
+/// `IssuingDistributionPoint { onlySomeReasons = keyCompromise }`.
+const IDP_ONLY_SOME_REASONS: [u8; 6] = [0x30, 0x04, 0x83, 0x02, 0x06, 0x40];
 
 fn signed_crl(serials: &[Vec<u8>]) -> Vec<u8> {
     build_crl(CrlSpec::new(serials.to_vec()))
@@ -737,4 +769,120 @@ fn una_crl_enorme_no_frena_ni_degrada_la_verificacion() {
     let huge = signed_crl(&many_serials(120_000));
     assert!(huge.len() > MAX_CRL_BYTES);
     assert_eq!(verify(LEAF_A, &[&huge]), trusted(FROM));
+}
+
+// ── Endurecimientos de CodeRabbit (A: extensiones críticas, C: cRLSign) ─
+
+/// El motivo de revocación (`reasonCode` = keyCompromise): extensión de entrada NO crítica.
+fn reason_code_ext() -> x509_cert::ext::Extension {
+    raw_extension("2.5.29.21", false, &[0x0A, 0x01, 0x01])
+}
+
+#[test]
+fn una_extension_critica_desconocida_de_la_crl_que_lista_el_serial_no_revoca() {
+    // RFC 5280 §5.2: una CRL con una crítica que no entendemos no vale para ningún fin.
+    let mut spec = CrlSpec::new(vec![serial_a()]);
+    spec.extensions = vec![raw_extension(UNKNOWN_OID, true, &[0x05, 0x00])];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Unknown);
+}
+
+#[test]
+fn una_extension_no_critica_desconocida_de_la_crl_no_impide_revocar() {
+    let mut spec = CrlSpec::new(vec![serial_a()]);
+    spec.extensions = vec![raw_extension(UNKNOWN_OID, false, &[0x05, 0x00])];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Revoked);
+}
+
+#[test]
+fn una_extension_critica_desconocida_en_la_entrada_de_la_hoja_no_revoca() {
+    // RFC 5280 §5.3: no se usa la entrada para el estado del cert → «no sé», no Revoked.
+    let mut spec = CrlSpec::new(vec![serial_a()]);
+    spec.entry_extensions = vec![(serial_a(), raw_extension(UNKNOWN_OID, true, &[0x05, 0x00]))];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Unknown);
+}
+
+#[test]
+fn una_extension_critica_de_entrada_de_otro_serial_no_impide_revocar_a_la_hoja() {
+    // La crítica cuelga de OTRA entrada: la de la hoja es limpia.
+    let other = vec![0x55, 0x66];
+    let mut spec = CrlSpec::new(vec![other.clone(), serial_a()]);
+    spec.entry_extensions = vec![(other, raw_extension(UNKNOWN_OID, true, &[0x05, 0x00]))];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Revoked);
+}
+
+#[test]
+fn una_extension_de_entrada_no_critica_desconocida_no_impide_revocar() {
+    let mut spec = CrlSpec::new(vec![serial_a()]);
+    spec.entry_extensions = vec![(serial_a(), raw_extension(UNKNOWN_OID, false, &[0x05, 0x00]))];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Revoked);
+}
+
+#[test]
+fn el_motivo_de_revocacion_no_critico_en_la_entrada_no_impide_revocar() {
+    let mut spec = CrlSpec::new(vec![serial_a()]);
+    spec.entry_extensions = vec![(serial_a(), reason_code_ext())];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Revoked);
+}
+
+/// La raíz de juguete con su `keyUsage` reemplazado (`None` = sin `keyUsage`). Sirve de
+/// emisor: `evaluate_crl` no revalida la firma del propio emisor, y la CRL se firma con su
+/// clave, que no cambia.
+fn root_with_key_usage(key_usage: Option<&[u8]>) -> Certificate {
+    let mut root = cert(ROOT);
+    let exts = root
+        .tbs_certificate
+        .extensions
+        .as_mut()
+        .expect("extensiones");
+    exts.retain(|e| e.extn_id.to_string() != "2.5.29.15");
+    if let Some(value) = key_usage {
+        exts.push(raw_extension("2.5.29.15", true, value));
+    }
+    root
+}
+
+fn eval_with_issuer(issuer: &Certificate) -> CrlVerdict {
+    let crl = signed_crl(&[serial_a()]);
+    evaluate_crl(&leaf(LEAF_A), issuer, &crl, NOW)
+}
+
+#[test]
+fn un_emisor_con_key_usage_sin_crl_sign_no_degrada_aunque_firme_una_crl_que_lista_la_hoja() {
+    // BIT STRING con sólo keyCertSign (bit 5): cierra la cadena pero no autoriza CRLs.
+    let issuer = root_with_key_usage(Some(&[0x03, 0x02, 0x02, 0x04]));
+    assert_eq!(eval_with_issuer(&issuer), CrlVerdict::Unknown);
+}
+
+#[test]
+fn un_emisor_con_crl_sign_puede_firmar_la_crl_que_revoca() {
+    // keyCertSign + cRLSign.
+    let issuer = root_with_key_usage(Some(&[0x03, 0x02, 0x01, 0x06]));
+    assert_eq!(eval_with_issuer(&issuer), CrlVerdict::Revoked);
+    // Sólo cRLSign (bit 6).
+    let only_crl = root_with_key_usage(Some(&[0x03, 0x02, 0x01, 0x02]));
+    assert_eq!(eval_with_issuer(&only_crl), CrlVerdict::Revoked);
+}
+
+#[test]
+fn un_emisor_sin_key_usage_conserva_el_comportamiento_permisivo_y_revoca() {
+    let issuer = root_with_key_usage(None);
+    assert_eq!(eval_with_issuer(&issuer), CrlVerdict::Revoked);
+}
+
+#[test]
+fn un_emisor_con_key_usage_mal_formado_no_degrada() {
+    // OCTET STRING donde va un BIT STRING: ilegible → falla cerrado.
+    let issuer = root_with_key_usage(Some(&[0x04, 0x01, 0xFF]));
+    assert_eq!(eval_with_issuer(&issuer), CrlVerdict::Unknown);
+}
+
+#[test]
+fn un_emisor_sin_crl_sign_tampoco_limpia_por_ausencia() {
+    // La CRL no cuenta para nada, tampoco para creer la ausencia.
+    let issuer = root_with_key_usage(Some(&[0x03, 0x02, 0x02, 0x04]));
+    let crl = signed_crl(&[vec![0x77, 0x77]]);
+    assert_eq!(
+        evaluate_crl(&leaf(LEAF_A), &issuer, &crl, NOW),
+        CrlVerdict::Unknown
+    );
 }

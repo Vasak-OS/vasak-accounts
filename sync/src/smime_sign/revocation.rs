@@ -7,8 +7,9 @@
 //! lista el serial de la hoja, el veredicto baja de «válido» a «firmado, no verificado».
 //! Nunca sube confianza, nunca marca «roto» (decisión #2). Todo lo que no sea una
 //! revocación demostrada —sin CRL, caché vacía, CRL vieja sin el serial, fuera de alcance,
-//! firma que no cierra, algoritmo no soportado, delta, extensión crítica que no
-//! entendemos— deja el veredicto como estaba: **best-effort, no una garantía**, igual que
+//! firma que no cierra, emisor no autorizado a firmar CRLs (`cRLSign`), algoritmo no
+//! soportado, delta, extensión crítica que no entendemos— deja el veredicto como estaba:
+//! **best-effort, no una garantía**, igual que
 //! el soft-fail de CRL de un navegador.
 //!
 //! **Lógica pura, sin red.** Esta etapa decide a partir de bytes de CRL que ya están en
@@ -37,14 +38,14 @@ use const_oid::db::rfc5280::{
 };
 use der::asn1::ObjectIdentifier;
 use der::{Decode, Encode};
-use x509_cert::crl::{CertificateList, TbsCertList};
+use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
 use x509_cert::ext::pkix::crl::dp::IssuingDistributionPoint;
 use x509_cert::ext::pkix::name::DistributionPointName;
 use x509_cert::ext::pkix::{AuthorityKeyIdentifier, CrlDistributionPoints, SubjectKeyIdentifier};
 use x509_cert::ext::Extension;
 use x509_cert::Certificate;
 
-use super::trust::verify_der_signature;
+use super::trust::{issuer_may_sign_crls, verify_der_signature};
 
 /// Tope de bytes de una CRL **antes** de parsearla. Una caché corrupta o una CRL hostil
 /// replayada puede venir enorme; parsear sin límite sería un freno de la sincronización.
@@ -118,9 +119,14 @@ pub(super) fn evaluate_crl(
         Err(()) => return CrlVerdict::Unknown,
     };
     if let Some(idp) = &idp {
-        // Indirecta: la emisión se delega a un tercero con su propio camino de validación,
-        // superficie que no sostenemos en S/MIME. Sólo-attribute-certs: no son PKCs.
-        if idp.indirect_crl || idp.only_contains_attribute_certs {
+        // Alcance por TIPO de certificado: una CRL que no cubre entidades finales no puede
+        // determinar el estado de la hoja, para NINGÚN fin (Revoked incluido), RFC 5280
+        // §6.3.3. Indirecta: la emisión se delega a un tercero con su propio camino de
+        // validación, superficie que no sostenemos en S/MIME. Sólo-attribute-certs: no son
+        // PKCs. Sólo-CA: no cubre entidades finales como la hoja. (El alcance por motivo o
+        // por distributionPoint es partición, no exclusión de tipo: no corta acá, sólo la
+        // ausencia, porque un serial listado identifica igual a un cert revocado auténtico.)
+        if idp.indirect_crl || idp.only_contains_attribute_certs || idp.only_contains_ca_certs {
             return CrlVerdict::Unknown;
         }
     }
@@ -129,15 +135,25 @@ pub(super) fn evaluate_crl(
         return CrlVerdict::Unknown;
     }
 
-    // 5) REVOKED es monótono: si el serial de la hoja está listado, se honra sin importar
-    //    frescura ni partición. La firma del emisor y el no-indirecta/no-delta ya se
-    //    verificaron, así que esta presencia es una revocación auténtica del emisor.
-    if serial_listed(tbs, leaf) {
-        return CrlVerdict::Revoked;
+    // Una extensión crítica a nivel-CRL que no entendemos invalida la CRL para CUALQUIER fin,
+    // el camino Revoked incluido (RFC 5280 §5.2). Corre acá, antes de mirar seriales, no sólo
+    // en el camino de ausencia: una CRL cuya semántica no sostenemos no degrada.
+    if !crl_critical_exts_understood(tbs.crl_extensions.as_deref()) {
+        return CrlVerdict::Unknown;
     }
 
-    // 6) AUSENCIA: sólo es confiable desde una CRL fresca, en alcance COMPLETO para la hoja
-    //    (entidad final) y sin extensiones críticas que no entendamos. Si no, «no sé».
+    // 5) REVOKED es monótono: si el serial de la hoja está listado en una entrada limpia, se
+    //    honra sin importar frescura ni partición. La firma del emisor, el alcance por tipo y
+    //    el no-delta ya se verificaron, así que esa presencia es una revocación auténtica. Una
+    //    extensión crítica de ENTRADA que no entendemos deja «no sé», no Revoked (RFC 5280 §5.3).
+    match serial_listed(tbs, leaf) {
+        SerialMatch::ListedUnknownCritical => return CrlVerdict::Unknown,
+        SerialMatch::Listed => return CrlVerdict::Revoked,
+        SerialMatch::NotListed => {}
+    }
+
+    // 6) AUSENCIA: sólo es confiable desde una CRL fresca y en alcance COMPLETO para la hoja
+    //    (entidad final). Las extensiones críticas ya se validaron arriba. Si no, «no sé».
     if absence_is_trustworthy(&crl, &idp, leaf, now_unix) {
         CrlVerdict::NotRevoked
     } else {
@@ -147,8 +163,9 @@ pub(super) fn evaluate_crl(
 
 /// ¿La CRL está emitida y firmada por el **emisor directo de la hoja**? Nombre del emisor
 /// de la CRL igual (por DER) al `subject` del emisor, consistencia de algoritmo
-/// outer==inner (mismo criterio que para los certs), compuerta AKI/SKI si ambos están, y
-/// la firma cierra con la clave del emisor usando un algoritmo soportado.
+/// outer==inner (mismo criterio que para los certs), autorización `cRLSign` del emisor,
+/// compuerta AKI/SKI si ambos están, y la firma cierra con la clave del emisor usando un
+/// algoritmo soportado.
 fn crl_signed_by_issuer(crl: &CertificateList, issuer: &Certificate) -> bool {
     let tbs = &crl.tbs_cert_list;
     // (a) issuer Name de la CRL == subject Name del emisor, por DER.
@@ -163,6 +180,13 @@ fn crl_signed_by_issuer(crl: &CertificateList, issuer: &Certificate) -> bool {
     // (b) Consistencia: el algoritmo de afuera y el del tbs tienen que ser el mismo, o es
     //     una CRL mal formada / manipulada (igual que en `verify_cert_signature`).
     if crl.signature_algorithm.oid != tbs.signature.oid {
+        return false;
+    }
+    // (b.5) El emisor tiene que estar autorizado a firmar CRLs: si declara keyUsage, exige
+    //       `cRLSign` (RFC 5280 §4.2.1.3, §6.3.3(f)). Un intermedio con `keyCertSign` pero sin
+    //       `cRLSign` cierra la confianza de cadena pero NO autoriza a degradar por CRL; es una
+    //       pregunta distinta de `ca_is_acceptable` (firmar certs). vasak-accounts#193.
+    if !issuer_may_sign_crls(issuer) {
         return false;
     }
     // (c) AKI(CRL) vs SKI(emisor): si ambos están y difieren, esta CRL es de otra clave del
@@ -210,18 +234,55 @@ fn issuer_subject_key_id(issuer: &Certificate) -> Option<Vec<u8>> {
     Some(ski.0.as_bytes().to_vec())
 }
 
-/// ¿El serial de la hoja está entre los revocados de la CRL? Compara por la magnitud del
+/// Resultado de buscar el serial de la hoja entre los revocados de una CRL.
+enum SerialMatch {
+    /// No está listado.
+    NotListed,
+    /// Listado en una entrada «limpia» → revocación auténtica del emisor.
+    Listed,
+    /// Listado, pero su entrada trae una extensión **crítica** que no entendemos: RFC 5280
+    /// §5.3 prohíbe usar esta CRL para el estado de ese cert, así que el llamador deja «no
+    /// sé» en vez de degradar.
+    ListedUnknownCritical,
+}
+
+/// Busca el serial de la hoja entre los revocados de la CRL. Compara por la magnitud del
 /// serial. `x509-cert` ya acota el serial a ≤ 20 octetos al decodificar, así que no hay
 /// seriales desmesurados que alojar. Barrido O(n), con el `n` acotado por el tope de bytes
-/// de la CRL.
-fn serial_listed(tbs: &TbsCertList, leaf: &Certificate) -> bool {
+/// de la CRL. Si la entrada que casa trae una extensión crítica de entrada que no
+/// entendemos, devuelve `ListedUnknownCritical` (fallo cerrado hacia «no sé», no hacia
+/// Revoked), RFC 5280 §5.3.
+fn serial_listed(tbs: &TbsCertList, leaf: &Certificate) -> SerialMatch {
     let Some(revoked) = &tbs.revoked_certificates else {
-        return false;
+        return SerialMatch::NotListed;
     };
     let target = normalized_serial(leaf.tbs_certificate.serial_number.as_bytes());
-    revoked
-        .iter()
-        .any(|rc| normalized_serial(rc.serial_number.as_bytes()) == target)
+    let mut listed = false;
+    for rc in revoked.iter() {
+        if normalized_serial(rc.serial_number.as_bytes()) != target {
+            continue;
+        }
+        if entry_has_unknown_critical(rc) {
+            return SerialMatch::ListedUnknownCritical;
+        }
+        listed = true;
+    }
+    if listed {
+        SerialMatch::Listed
+    } else {
+        SerialMatch::NotListed
+    }
+}
+
+/// ¿La entrada de revocación trae alguna extensión **crítica** que no entendemos? Hoy no
+/// procesamos ninguna `crlEntryExtension`, así que cualquier extensión crítica de entrada
+/// cuenta como no entendida (RFC 5280 §5.3). Las no-críticas (p. ej. el motivo de
+/// revocación) no bloquean: la revocación se honra igual.
+fn entry_has_unknown_critical(entry: &RevokedCert) -> bool {
+    entry
+        .crl_entry_extensions
+        .as_deref()
+        .is_some_and(|exts| exts.iter().any(|e| e.critical))
 }
 
 /// La magnitud de un serial DER INTEGER, sin su `0x00` de padding de signo. Es
@@ -240,10 +301,10 @@ fn normalized_serial(bytes: &[u8]) -> &[u8] {
 }
 
 /// ¿Se puede creer la **ausencia** del serial en esta CRL? Exige frescura
-/// (`thisUpdate ≤ now < nextUpdate`, con `nextUpdate` presente), alcance completo para
+/// (`thisUpdate ≤ now < nextUpdate`, con `nextUpdate` presente) y alcance completo para
 /// entidades finales (ni sólo-CA ni sólo-attribute, ni particionada por motivos, y si la
-/// CRL nombra su partición por `distributionPoint`, que sea una de las de la hoja), y que
-/// no haya ninguna extensión crítica del CRL que no entendamos.
+/// CRL nombra su partición por `distributionPoint`, que sea una de las de la hoja). Las
+/// extensiones críticas a nivel-CRL ya las validó `evaluate_crl` antes de llegar acá.
 fn absence_is_trustworthy(
     crl: &CertificateList,
     idp: &Option<IssuingDistributionPoint>,
@@ -279,9 +340,9 @@ fn absence_is_trustworthy(
         }
     }
 
-    // Ninguna extensión crítica del CRL fuera de las que entendemos (IDP). Una crítica
-    // desconocida invalida la confianza en la ausencia (fallo cerrado), como en el cert.
-    crl_critical_exts_understood(tbs.crl_extensions.as_deref())
+    // Las extensiones críticas a nivel-CRL ya se validaron en `evaluate_crl` antes de este
+    // punto (RFC 5280 §5.2), así que si llegamos acá la ausencia es confiable.
+    true
 }
 
 /// ¿El `distributionPoint` que nombra el IDP de la CRL coincide (por DER) con alguno de los

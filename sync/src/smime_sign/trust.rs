@@ -179,7 +179,7 @@ fn trust_path<'a>(
         .map(|cert| (cert, cert.tbs_certificate.subject.to_der().ok()))
         .collect();
     // El emisor directo de la hoja: lo setea `find_trust_path` **sólo** en el nivel de la
-    // hoja (`depth == 0`) cuando un camino cierra, con el certificado que emitió la hoja.
+    // hoja (cuando la cadena es sólo la hoja) al cerrar un camino, con el cert que la emitió.
     let mut leaf_issuer: Option<Certificate> = None;
     let closed = find_trust_path(
         &mut chain,
@@ -187,7 +187,6 @@ fn trust_path<'a>(
         &candidates,
         anchors,
         now_unix,
-        0,
         &mut budget,
         &mut leaf_issuer,
     );
@@ -204,20 +203,21 @@ fn trust_path<'a>(
 /// vencida junto a su renovada con la misma clave, o intermedios cross-signed) no descarte
 /// un camino válido por los otros (#196). `intermediates_below` es la cantidad de
 /// intermedios **no** self-issued ya colocados debajo del eslabón actual, la cuenta que
-/// gobierna el `pathLenConstraint` (RFC 5280 §4.2.1.9, #195). `depth` acota el largo de la
-/// cadena y `budget` el total de verificaciones de firma: agotar cualquiera de los dos
-/// corta en «no confiable» (fail-safe, nunca un «válido» de más).
+/// gobierna el `pathLenConstraint` (RFC 5280 §4.2.1.9, #195). La profundidad de la cadena
+/// (`chain.len()`) acota su largo y `budget` el total de verificaciones de firma: agotar
+/// cualquiera de los dos corta en «no confiable» (fail-safe, nunca un «válido» de más).
 fn find_trust_path<'a>(
     chain: &mut Vec<&'a Certificate>,
     intermediates_below: usize,
     candidates: &[(&'a Certificate, Option<Vec<u8>>)],
     anchors: &[TrustAnchor],
     now_unix: u64,
-    depth: usize,
     budget: &mut usize,
     leaf_issuer: &mut Option<Certificate>,
 ) -> bool {
-    if depth > MAX_CHAIN_DEPTH {
+    // La profundidad es el largo de la cadena menos la hoja: `chain` arranca con sólo la
+    // hoja (profundidad 0) y cada recursión apila un eslabón antes de llamar.
+    if chain.len() - 1 > MAX_CHAIN_DEPTH {
         return false;
     }
     let current = *chain.last().expect("la cadena arranca con la hoja");
@@ -243,12 +243,9 @@ fn find_trust_path<'a>(
             && ca_is_acceptable(&anchor.cert, now_unix, intermediates_below)
             && name_constraints_allow(&anchor.cert, chain.as_slice())
         {
-            // Si `current` es la hoja (`depth == 0`), el ancla la emitió directamente: es
-            // su emisor directo. En niveles más arriba no se toca (el emisor de la hoja
-            // ya es un intermedio colocado abajo). vasak-accounts#193.
-            if depth == 0 {
-                *leaf_issuer = Some(anchor.cert.clone());
-            }
+            // Si `current` es la hoja, el ancla la emitió directamente: es su emisor
+            // directo (ver [`record_leaf_issuer`]). vasak-accounts#193.
+            record_leaf_issuer(chain, leaf_issuer, &anchor.cert);
             return true;
         }
     }
@@ -282,8 +279,8 @@ fn find_trust_path<'a>(
             continue;
         }
         // RFC 5280 §4.2.1.9: un intermedio self-issued (subject == issuer) no consume cupo
-        // de `pathLen` de los emisores que tiene encima; sí cuenta para `depth`, que acota
-        // el largo real de la cadena.
+        // de `pathLen` de los emisores que tiene encima; sí cuenta para la profundidad, que
+        // acota el largo real de la cadena.
         let next_below = if is_self_issued(parent) {
             intermediates_below
         } else {
@@ -296,24 +293,36 @@ fn find_trust_path<'a>(
             candidates,
             anchors,
             now_unix,
-            depth + 1,
             budget,
             leaf_issuer,
         );
         chain.pop();
         if closed {
-            // Si `parent` es el emisor de la hoja (lo acabamos de apilar sobre ella en el
-            // nivel `depth == 0`) y el camino cerró más arriba, `parent` es su emisor
-            // directo. Sólo el nivel de la hoja lo registra. vasak-accounts#193.
-            if depth == 0 {
-                *leaf_issuer = Some(parent.clone());
-            }
+            // Si `parent` es el emisor de la hoja (lo apilamos sobre ella, así que tras el
+            // `pop` la cadena vuelve a ser sólo la hoja) y el camino cerró más arriba,
+            // `parent` es su emisor directo (ver [`record_leaf_issuer`]). vasak-accounts#193.
+            record_leaf_issuer(chain, leaf_issuer, parent);
             return true;
         }
     }
 
     // Ni un ancla ni un intermedio llevaron a un camino de confianza.
     false
+}
+
+/// Registra el **emisor directo de la hoja** (`issuer`) cuando el eslabón al que se le
+/// buscó emisor es la hoja misma: la cadena tiene sólo a la hoja (`chain.len() == 1`),
+/// porque la hoja arranca la cadena y el `find_trust_path` del nivel de la hoja ya hizo
+/// `pop` de cualquier intermedio que hubiera apilado. En niveles más arriba no hace nada:
+/// el emisor de la hoja ya quedó fijado en el nivel de la hoja. vasak-accounts#193.
+fn record_leaf_issuer(
+    chain: &[&Certificate],
+    leaf_issuer: &mut Option<Certificate>,
+    issuer: &Certificate,
+) {
+    if chain.len() == 1 {
+        *leaf_issuer = Some(issuer.clone());
+    }
 }
 
 /// ¿El cert es **self-issued** (RFC 5280 §4.2.1.9): su `subject` igual a su `issuer` por
@@ -426,6 +435,21 @@ fn ca_key_usage_ok(ca: &Certificate) -> bool {
     match read_extension::<KeyUsage>(ca, ID_CE_KEY_USAGE) {
         Ok(None) => true,
         Ok(Some(ku)) => ku.key_cert_sign(),
+        Err(()) => false,
+    }
+}
+
+/// ¿El emisor está autorizado a **firmar CRLs**? Si declara `keyUsage`, tiene que asertar
+/// `cRLSign` (RFC 5280 §4.2.1.3, §6.3.3(f)); una `keyUsage` presente pero ilegible falla
+/// cerrado, y ausente es permisivo (legacy), mismo criterio que [`ca_key_usage_ok`]. Es una
+/// pregunta **distinta** de la confianza de cadena: firmar certificados (`keyCertSign`) y
+/// publicar CRLs (`cRLSign`) son autorizaciones separadas, así que un intermedio puede cerrar
+/// el camino y aun así no estar habilitado a degradar por CRL. La usa la etapa de revocación
+/// ([`super::revocation`]). vasak-accounts#193.
+pub(super) fn issuer_may_sign_crls(issuer: &Certificate) -> bool {
+    match read_extension::<KeyUsage>(issuer, ID_CE_KEY_USAGE) {
+        Ok(None) => true,
+        Ok(Some(ku)) => ku.crl_sign(),
         Err(()) => false,
     }
 }
