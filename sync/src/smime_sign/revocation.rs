@@ -141,15 +141,21 @@ pub(super) fn evaluate_crl(
     if !crl_critical_exts_understood(tbs.crl_extensions.as_deref()) {
         return CrlVerdict::Unknown;
     }
+    // Lo mismo para una extensión crítica de ENTRADA que no entendemos, en CUALQUIER entrada
+    // (no sólo la de la hoja): RFC 5280 §5.3 inutiliza la CRL entera para el estado de
+    // cualquier certificado. Una crítica de entrada podría cambiar la atribución de entradas a
+    // certificados (p. ej. un `certificateIssuer` crítico), así que ni Revoked ni la ausencia
+    // son confiables desde esta CRL.
+    if !crl_entry_critical_exts_understood(tbs) {
+        return CrlVerdict::Unknown;
+    }
 
-    // 5) REVOKED es monótono: si el serial de la hoja está listado en una entrada limpia, se
-    //    honra sin importar frescura ni partición. La firma del emisor, el alcance por tipo y
-    //    el no-delta ya se verificaron, así que esa presencia es una revocación auténtica. Una
-    //    extensión crítica de ENTRADA que no entendemos deja «no sé», no Revoked (RFC 5280 §5.3).
-    match serial_listed(tbs, leaf) {
-        SerialMatch::ListedUnknownCritical => return CrlVerdict::Unknown,
-        SerialMatch::Listed => return CrlVerdict::Revoked,
-        SerialMatch::NotListed => {}
+    // 5) REVOKED es monótono: si el serial de la hoja está listado, se honra sin importar
+    //    frescura ni partición. La firma del emisor, el alcance por tipo, el no-delta y la
+    //    ausencia de extensiones críticas que no entendemos (de CRL y de entrada) ya se
+    //    verificaron, así que esa presencia es una revocación auténtica del emisor.
+    if serial_listed(tbs, leaf) {
+        return CrlVerdict::Revoked;
     }
 
     // 6) AUSENCIA: sólo es confiable desde una CRL fresca y en alcance COMPLETO para la hoja
@@ -234,50 +240,38 @@ fn issuer_subject_key_id(issuer: &Certificate) -> Option<Vec<u8>> {
     Some(ski.0.as_bytes().to_vec())
 }
 
-/// Resultado de buscar el serial de la hoja entre los revocados de una CRL.
-enum SerialMatch {
-    /// No está listado.
-    NotListed,
-    /// Listado en una entrada «limpia» → revocación auténtica del emisor.
-    Listed,
-    /// Listado, pero su entrada trae una extensión **crítica** que no entendemos: RFC 5280
-    /// §5.3 prohíbe usar esta CRL para el estado de ese cert, así que el llamador deja «no
-    /// sé» en vez de degradar.
-    ListedUnknownCritical,
-}
-
-/// Busca el serial de la hoja entre los revocados de la CRL. Compara por la magnitud del
+/// ¿El serial de la hoja está entre los revocados de la CRL? Compara por la magnitud del
 /// serial. `x509-cert` ya acota el serial a ≤ 20 octetos al decodificar, así que no hay
 /// seriales desmesurados que alojar. Barrido O(n), con el `n` acotado por el tope de bytes
-/// de la CRL. Si la entrada que casa trae una extensión crítica de entrada que no
-/// entendemos, devuelve `ListedUnknownCritical` (fallo cerrado hacia «no sé», no hacia
-/// Revoked), RFC 5280 §5.3.
-fn serial_listed(tbs: &TbsCertList, leaf: &Certificate) -> SerialMatch {
+/// de la CRL. Las extensiones críticas de entrada que no entendemos las ataja antes
+/// [`crl_entry_critical_exts_understood`] (RFC 5280 §5.3), así que acá sólo importa si el
+/// serial figura.
+fn serial_listed(tbs: &TbsCertList, leaf: &Certificate) -> bool {
     let Some(revoked) = &tbs.revoked_certificates else {
-        return SerialMatch::NotListed;
+        return false;
     };
     let target = normalized_serial(leaf.tbs_certificate.serial_number.as_bytes());
-    let mut listed = false;
-    for rc in revoked.iter() {
-        if normalized_serial(rc.serial_number.as_bytes()) != target {
-            continue;
-        }
-        if entry_has_unknown_critical(rc) {
-            return SerialMatch::ListedUnknownCritical;
-        }
-        listed = true;
-    }
-    if listed {
-        SerialMatch::Listed
-    } else {
-        SerialMatch::NotListed
-    }
+    revoked
+        .iter()
+        .any(|rc| normalized_serial(rc.serial_number.as_bytes()) == target)
 }
 
-/// ¿La entrada de revocación trae alguna extensión **crítica** que no entendemos? Hoy no
-/// procesamos ninguna `crlEntryExtension`, así que cualquier extensión crítica de entrada
-/// cuenta como no entendida (RFC 5280 §5.3). Las no-críticas (p. ej. el motivo de
-/// revocación) no bloquean: la revocación se honra igual.
+/// ¿Toda extensión **crítica** de ENTRADA de la CRL es una que entendemos? RFC 5280 §5.3: si
+/// **cualquier** entrada (cualquier serial, no sólo la de la hoja) trae una `crlEntryExtension`
+/// crítica que no podemos procesar, la CRL entera queda inutilizable para determinar el estado
+/// de **cualquier** certificado —podría cambiar la atribución de entradas a certificados—, así
+/// que no se degrada ni se cree la ausencia desde ella. Hoy no procesamos ninguna entry-ext,
+/// de modo que cualquier crítica de entrada cuenta como no entendida; las no-críticas (motivo
+/// de revocación, fecha de invalidez) no cuentan.
+fn crl_entry_critical_exts_understood(tbs: &TbsCertList) -> bool {
+    let Some(revoked) = &tbs.revoked_certificates else {
+        return true;
+    };
+    !revoked.iter().any(entry_has_unknown_critical)
+}
+
+/// ¿La entrada de revocación trae alguna extensión **crítica**? Hoy no procesamos ninguna
+/// `crlEntryExtension`, así que cualquier crítica cuenta como no entendida (RFC 5280 §5.3).
 fn entry_has_unknown_critical(entry: &RevokedCert) -> bool {
     entry
         .crl_entry_extensions

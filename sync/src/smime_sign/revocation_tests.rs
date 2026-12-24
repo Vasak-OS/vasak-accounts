@@ -802,12 +802,31 @@ fn una_extension_critica_desconocida_en_la_entrada_de_la_hoja_no_revoca() {
 }
 
 #[test]
-fn una_extension_critica_de_entrada_de_otro_serial_no_impide_revocar_a_la_hoja() {
-    // La crítica cuelga de OTRA entrada: la de la hoja es limpia.
+fn una_extension_critica_de_entrada_desconocida_en_cualquier_entrada_da_unknown() {
+    // RFC 5280 §5.3: una crítica de entrada que no entendemos en CUALQUIER entrada —acá
+    // cuelga de la de OTRO serial, con la de la hoja limpia y la hoja listada— inutiliza la
+    // CRL entera para el estado de cualquier cert, así que da «no sé», NO Revoked.
     let other = vec![0x55, 0x66];
     let mut spec = CrlSpec::new(vec![other.clone(), serial_a()]);
     spec.entry_extensions = vec![(other, raw_extension(UNKNOWN_OID, true, &[0x05, 0x00]))];
-    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Revoked);
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Unknown);
+}
+
+#[test]
+fn una_extension_critica_de_entrada_desconocida_en_otra_entrada_tampoco_limpia_por_ausencia() {
+    // Gemela del anterior por el camino de AUSENCIA: la hoja NO está listada, pero otra
+    // entrada (otro serial) trae una crítica de entrada desconocida. RFC 5280 §5.3 inutiliza
+    // la CRL entera, así que tampoco se cree la ausencia pese a ser fresca y en alcance.
+    let other = vec![0x55, 0x66];
+    // Control: sin la crítica, esa misma CRL (fresca, en alcance, sin la hoja) limpia.
+    assert_eq!(
+        eval(LEAF_A, ROOT, &signed_crl(&[other.clone()])),
+        CrlVerdict::NotRevoked
+    );
+    // Con la crítica de entrada en esa otra entrada, la CRL entera queda inutilizable.
+    let mut spec = CrlSpec::new(vec![other.clone()]);
+    spec.entry_extensions = vec![(other, raw_extension(UNKNOWN_OID, true, &[0x05, 0x00]))];
+    assert_eq!(eval(LEAF_A, ROOT, &build_crl(spec)), CrlVerdict::Unknown);
 }
 
 #[test]
