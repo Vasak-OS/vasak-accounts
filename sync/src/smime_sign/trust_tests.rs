@@ -24,7 +24,7 @@ use der::asn1::{BitString, OctetString};
 
 /// Un instante dentro de la vigencia de todo lo bueno (2026-12-21 00:00 UTC): los
 /// certs buenos valen del 2026-01-01 al 2046-01-01.
-const NOW: u64 = 1_797_811_200;
+pub(super) const NOW: u64 = 1_797_811_200;
 const GOOD_FROM: &str = "confiable@vasak.test";
 
 macro_rules! fixture {
@@ -41,7 +41,7 @@ const CA: &[u8] = fixture!("ca.der");
 const CA_INTERMEDIATE: &[u8] = fixture!("ca-intermedio.der");
 
 /// La hoja (primero) y los certs que viajan con ella en el `.p12` (el resto).
-fn chain_of(p12: &[u8]) -> (Certificate, Vec<Certificate>) {
+pub(super) fn chain_of(p12: &[u8]) -> (Certificate, Vec<Certificate>) {
     let identity = parse_pkcs12(p12, PASSWORD).expect("el .p12 de prueba parsea");
     let mut certs = identity
         .certs
@@ -51,7 +51,7 @@ fn chain_of(p12: &[u8]) -> (Certificate, Vec<Certificate>) {
     (leaf, certs.collect())
 }
 
-fn anchors(ders: &[&[u8]]) -> Vec<TrustAnchor> {
+pub(super) fn anchors(ders: &[&[u8]]) -> Vec<TrustAnchor> {
     ders.iter()
         .map(|der| TrustAnchor::from_der(der).expect("el ancla de prueba parsea"))
         .collect()

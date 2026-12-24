@@ -1097,6 +1097,8 @@ mod edge_cases;
 #[cfg(test)]
 mod leaf_not_after_tests;
 #[cfg(test)]
+mod revocation_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod trust_tests;
