@@ -1017,6 +1017,14 @@ impl<K: KeySource> StoreManager<K> {
         inner.entries.retain(|id, _| wanted.contains(id));
         inner.wanted = wanted;
 
+        // Reconciliar la tabla crea y borra bases sin tocar `reset_epochs`: no es
+        // una transición dirigida por el usuario, así que no obsoleta un reset
+        // pendiente. Es seguro porque toda base que acá se recrea nace **vacía**
+        // —las anclas S/MIME sólo entran por `AddSmimeTrustAnchor`, gateado con
+        // `store.email`—, y `prune` sólo borra bases ya apagadas o de cuentas que
+        // el servicio de cuentas confirmó idas. Un reset `Stale` que se escapara no
+        // puede, por eso, destruir anclas. Si algún día esto resucitara contenido
+        // con anclas, habría que bumpear el epoch acá (`vasak-accounts#198`).
         self.run(&mut inner, None).await;
         let unlocked = inner.keyring == KeyringState::Unlocked;
         if let Some(listings) = &inner.listings {
