@@ -546,6 +546,132 @@ mod tests {
         assert!(store.take_changes().is_empty());
     }
 
+    // ---- Ventana TOCTOU entre el snapshot de anclas y la escritura (vasak-accounts#205) ----
+
+    /// La fila de cuerpo que un lote de sync escribiría: veredicto dado, sin más.
+    fn batch_body(message_id: i64, smime_status: Option<i64>) -> MessageBodyRow {
+        MessageBodyRow {
+            message_id,
+            text_body: Some("cuerpo".into()),
+            html_body: None,
+            truncated: false,
+            smime_status,
+            smime_signer: Some("ana@x.com".into()),
+            smime_not_after: None,
+            smime_encrypted: None,
+            pgp_status: None,
+            pgp_signer: None,
+            pgp_encrypted: None,
+            auth_spf: None,
+            auth_dkim: None,
+            auth_dmarc: None,
+            auth_authserv_id: None,
+        }
+    }
+
+    #[test]
+    fn un_lote_con_snapshot_rancio_no_deja_un_valido_si_se_quito_un_ancla_en_la_ventana() {
+        let temp = TempDir::new("anclas-toctou-rancio");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, None, None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        // El lote toma su snapshot: anclas + generación.
+        let snapshot_generation = store.smime_anchor_generation().unwrap();
+        // El lote verificó contra ese snapshot y calculó «válido».
+        let opened = vec![(batch_body(id, Some(1)), Vec::new())];
+        // Durante la descarga sin lock, alguien quita el ancla.
+        assert!(store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap());
+        assert!(store.smime_anchor_generation().unwrap() > snapshot_generation);
+
+        store.store_opened(opened, snapshot_generation).unwrap();
+
+        assert_eq!(
+            raw_status(&store, id),
+            Some(0),
+            "el veredicto «válido» contra un ancla ya quitada no puede sobrevivir"
+        );
+    }
+
+    #[test]
+    fn un_lote_con_snapshot_rancio_tampoco_deja_un_valido_si_se_agrego_un_ancla_en_la_ventana() {
+        let temp = TempDir::new("anclas-toctou-agregar");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, None, None);
+        let snapshot_generation = store.smime_anchor_generation().unwrap();
+        let opened = vec![(batch_body(id, Some(1)), Vec::new())];
+        assert!(store.add_smime_trust_anchor(CA).unwrap());
+
+        store.store_opened(opened, snapshot_generation).unwrap();
+
+        // Sobre-amplio y fail-safe: ante cualquier cambio del conjunto, se degrada.
+        assert_eq!(raw_status(&store, id), Some(0));
+    }
+
+    #[test]
+    fn un_lote_sin_cambios_de_anclas_en_la_ventana_conserva_su_veredicto_valido() {
+        let temp = TempDir::new("anclas-toctou-control");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, None, None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        let snapshot_generation = store.smime_anchor_generation().unwrap();
+        let opened = vec![(batch_body(id, Some(1)), Vec::new())];
+
+        store.store_opened(opened, snapshot_generation).unwrap();
+
+        assert_eq!(raw_status(&store, id), Some(1));
+    }
+
+    #[test]
+    fn la_generacion_de_anclas_nace_en_cero() {
+        let temp = TempDir::new("anclas-gen-cero");
+        let store = open_store(&temp);
+        assert_eq!(store.smime_anchor_generation().unwrap(), 0);
+    }
+
+    #[test]
+    fn agregar_un_ancla_sube_la_generacion_una_sola_vez_aunque_se_repita() {
+        let temp = TempDir::new("anclas-gen-agregar");
+        let mut store = open_store(&temp);
+        let g0 = store.smime_anchor_generation().unwrap();
+
+        assert!(store.add_smime_trust_anchor(CA).unwrap());
+        let g1 = store.smime_anchor_generation().unwrap();
+        assert!(g1 > g0);
+
+        assert!(!store.add_smime_trust_anchor(CA).unwrap());
+        assert_eq!(store.smime_anchor_generation().unwrap(), g1);
+    }
+
+    #[test]
+    fn quitar_un_ancla_sube_la_generacion_y_una_huella_inexistente_no() {
+        let temp = TempDir::new("anclas-gen-quitar");
+        let mut store = open_store(&temp);
+        store.add_smime_trust_anchor(CA).unwrap();
+        let g1 = store.smime_anchor_generation().unwrap();
+
+        assert!(!store.remove_smime_trust_anchor("no-es-una-huella").unwrap());
+        assert_eq!(store.smime_anchor_generation().unwrap(), g1);
+
+        assert!(store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap());
+        assert!(store.smime_anchor_generation().unwrap() > g1);
+    }
+
+    #[test]
+    fn la_generacion_de_anclas_es_independiente_de_la_del_area_de_correo() {
+        let temp = TempDir::new("anclas-gen-independiente");
+        let mut store = open_store(&temp);
+        let email_before = super::super::read_generation(&store.connection, EMAIL_AREA).unwrap();
+
+        store.add_smime_trust_anchor(CA).unwrap();
+
+        // Agregar no anuncia nada del área de correo: sólo sube el contador dedicado.
+        assert_eq!(
+            super::super::read_generation(&store.connection, EMAIL_AREA).unwrap(),
+            email_before
+        );
+        assert!(store.take_changes().is_empty());
+    }
+
     // ---- Re-evaluación al abrir por vencimiento (vasak-accounts#197) ----
 
     #[test]
