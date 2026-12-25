@@ -5016,4 +5016,113 @@ mod tests {
         assert!(!f.paths("cuenta").dir.exists());
         assert_eq!(f.state("cuenta").await, StoreState::Disabled);
     }
+
+    // ── Anclas S/MIME inertes retenidas (vasak-accounts#198) ────────────────
+
+    const ANCLA_CA: &[u8] = include_bytes!("../../tests/fixtures/smime/trust/ca.der");
+
+    /// Una cuenta que tuvo correo, se le agregó un ancla y se re-listó **sin**
+    /// correo (sólo contactos y calendario): la base sigue abierta y encendida,
+    /// con el ancla inerte adentro.
+    async fn sin_correo_con_ancla(label: &str) -> Fixture {
+        let f = listed_with(label, &["email"]).await;
+        assert!(f
+            .manager
+            .add_smime_trust_anchor("cuenta", ANCLA_CA)
+            .await
+            .unwrap());
+        f.advance(Duration::from_secs(60));
+        f.list(AccountListing::Listed(vec![account(
+            "cuenta",
+            &["contacts", "calendar"],
+        )]))
+        .await;
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+        f
+    }
+
+    #[tokio::test]
+    async fn vaciar_una_cuenta_sin_correo_con_anclas_retenidas_sin_permiso_se_rechaza() {
+        let f = sin_correo_con_ancla("ancla-clear").await;
+
+        let result = f.manager.clear("cuenta", false).await;
+
+        assert!(matches!(result, Err(StoreError::PermissionRequired)));
+        assert!(f.paths("cuenta").dir.exists(), "la base no se tocó");
+        assert_eq!(
+            f.manager.smime_trust_anchors("cuenta").await.unwrap(),
+            vec![ANCLA_CA.to_vec()],
+            "el ancla sigue ahí"
+        );
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+    }
+
+    #[tokio::test]
+    async fn apagar_una_cuenta_sin_correo_con_anclas_retenidas_sin_permiso_se_rechaza() {
+        let f = sin_correo_con_ancla("ancla-apagar").await;
+
+        let result = f.manager.set_enabled("cuenta", false, false).await;
+
+        assert!(matches!(result, Err(StoreError::PermissionRequired)));
+        assert!(
+            f.settings().is_enabled("cuenta"),
+            "no se tenía que guardar enabled=false"
+        );
+        assert!(f.paths("cuenta").dir.exists());
+        assert_eq!(
+            f.manager.smime_trust_anchors("cuenta").await.unwrap(),
+            vec![ANCLA_CA.to_vec()]
+        );
+    }
+
+    /// Residual asumido del llavero bloqueado: al bloquearse, la base se cierra
+    /// y el ancla no se puede confirmar; el reset legítimo procede.
+    #[tokio::test]
+    async fn con_el_llavero_bloqueado_las_anclas_no_se_confirman_y_el_reset_sin_correo_procede() {
+        let f = sin_correo_con_ancla("ancla-bloqueado").await;
+        f.keys.state().locked = true;
+        f.advance(Duration::from_secs(60));
+        f.list(AccountListing::Listed(vec![account(
+            "cuenta",
+            &["contacts", "calendar"],
+        )]))
+        .await;
+        assert_eq!(f.state("cuenta").await, StoreState::Locked);
+
+        f.manager.clear("cuenta", false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vaciar_y_apagar_una_cuenta_sin_correo_con_anclas_procede_con_el_permiso() {
+        let f = sin_correo_con_ancla("ancla-permiso").await;
+
+        f.manager.clear("cuenta", true).await.unwrap();
+        assert!(
+            f.manager
+                .smime_trust_anchors("cuenta")
+                .await
+                .unwrap()
+                .is_empty(),
+            "con el permiso el vaciado sí se lleva el ancla"
+        );
+
+        let g = sin_correo_con_ancla("ancla-permiso-apagar").await;
+        g.manager.set_enabled("cuenta", false, true).await.unwrap();
+        assert!(!g.settings().is_enabled("cuenta"));
+    }
+
+    #[tokio::test]
+    async fn vaciar_una_cuenta_de_solo_contactos_sin_anclas_procede_sin_permiso() {
+        let f = listed_with("sin-anclas", &["contacts", "calendar"]).await;
+        assert!(f
+            .manager
+            .smime_trust_anchors("cuenta")
+            .await
+            .unwrap()
+            .is_empty());
+
+        f.manager.clear("cuenta", false).await.unwrap();
+
+        assert_eq!(f.state("cuenta").await, StoreState::Open, "se rehízo vacía");
+    }
 }
