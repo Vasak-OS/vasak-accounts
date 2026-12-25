@@ -646,7 +646,8 @@ struct Inner {
     area_accounts: BTreeMap<&'static str, BTreeMap<String, String>>,
     entries: BTreeMap<String, Entry>,
     /// El contador de ciclo de vida de cada cuenta: sube en cada transición que
-    /// crea o destruye su base (`clear`, `set_enabled`). Cierra las carreras de
+    /// crea, destruye o **reemplaza** su base (`clear`, `set_enabled`, y el rehecho
+    /// vacío por clave perdida en `bring_account`). Cierra las carreras de
     /// `vasak-accounts#198` entre pedir el permiso de un reset y ejecutarlo: el
     /// handler lo captura **antes** de la espera del permiso y el reset lo
     /// revalida bajo esta cerradura; si subió, otra transición pasó en el medio y
@@ -1017,14 +1018,16 @@ impl<K: KeySource> StoreManager<K> {
         inner.entries.retain(|id, _| wanted.contains(id));
         inner.wanted = wanted;
 
-        // Reconciliar la tabla crea y borra bases sin tocar `reset_epochs`: no es
-        // una transición dirigida por el usuario, así que no obsoleta un reset
-        // pendiente. Es seguro porque toda base que acá se recrea nace **vacía**
-        // —las anclas S/MIME sólo entran por `AddSmimeTrustAnchor`, gateado con
-        // `store.email`—, y `prune` sólo borra bases ya apagadas o de cuentas que
-        // el servicio de cuentas confirmó idas. Un reset `Stale` que se escapara no
-        // puede, por eso, destruir anclas. Si algún día esto resucitara contenido
-        // con anclas, habría que bumpear el epoch acá (`vasak-accounts#198`).
+        // Reconciliar **reemplaza** y borra bases; cada caso obsoleta —o no— un
+        // reset pendiente por su cuenta (`vasak-accounts#198`):
+        // - Rehacer una base vacía (clave perdida) sí sube el contador, en
+        //   `bring_account`: la base de reemplazo puede recibir anclas por
+        //   `AddSmimeTrustAnchor` (gateado con `store.email`) antes de que un reset
+        //   pendiente se reanude, así que ese reset tiene que dar `Stale`.
+        // - Borrar la base de una cuenta apagada no sube nada acá: el apagado que
+        //   la dejó así ya subió el contador (`set_enabled`).
+        // - Borrar la base de una cuenta que el servicio de cuentas confirmó ida no
+        //   sube nada: un reset pendiente sobre ella muere antes en `require_listed`.
         self.run(&mut inner, None).await;
         let unlocked = inner.keyring == KeyringState::Unlocked;
         if let Some(listings) = &inner.listings {
@@ -1881,6 +1884,13 @@ impl<K: KeySource> StoreManager<K> {
         if let Ok((store, _)) = &result {
             self.register_readers(account_id, store);
         }
+        // Rehacer la base vacía (clave perdida o que no abría) **reemplaza** la
+        // base: un reset que capturó el ciclo de vida antes de este rehecho apunta
+        // a una base que ya no existe, así que sube el contador para que, al
+        // reanudarse, dé `Stale` en vez de borrar la de reemplazo —y las anclas que
+        // otro llamante haya agregado con `store.email` mientras tanto—
+        // (`vasak-accounts#198`). Reabrir la **misma** base (`false`) no lo sube.
+        let rebuilt = matches!(&result, Ok((_, true)));
         let entry = inner.entry(account_id);
         match result {
             Ok((store, false)) => {
@@ -1899,6 +1909,9 @@ impl<K: KeySource> StoreManager<K> {
                 tracing::warn!("la base de «{account_id}» no está disponible: {e}");
                 entry.set(StoreState::Unavailable, e.public_detail());
             }
+        }
+        if rebuilt {
+            inner.bump_reset_epoch(account_id);
         }
     }
 
