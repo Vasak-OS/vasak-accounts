@@ -1133,26 +1133,29 @@ impl<K: KeySource> StoreManager<K> {
             || Self::reset_destroys_confirmed_anchors(inner, account_id)
     }
 
-    /// ¿El borrado de esta cuenta destruiría anclas S/MIME que se pueden
-    /// **confirmar** bajo la cerradura ya tomada? Lee la base abierta en memoria
-    /// —su conexión ya tiene la clave aplicada, no vuelve a tocar el llavero— y
-    /// pregunta si hay alguna ancla.
+    /// ¿El borrado de esta cuenta exige `store.email` por sus anclas S/MIME? Lee
+    /// la base abierta en memoria —su conexión ya tiene la clave aplicada, no
+    /// vuelve a tocar el llavero— y pregunta si hay alguna ancla.
     ///
-    /// Sólo cuenta lo confirmado. Si la base no está abierta no se puede mirar, y
-    /// eso incluye el caso del **llavero bloqueado**: al bloquearse, la vuelta de
-    /// la tabla cierra las bases encendidas, así que la entrada queda sin `store`.
-    /// En esa situación —o si la consulta falla— se devuelve `false`: no se rompe
-    /// el reset legítimo de una cuenta de sólo contactos o calendario por no poder
-    /// confirmar sus anclas. Residual asumido (`vasak-accounts#198`): con el
-    /// llavero bloqueado, un reset sin `store.email` puede llevarse anclas inertes
-    /// cuya base no estaba abierta; la dirección sigue fail-safe (perder anclas
-    /// sólo reduce la confianza, nunca fabrica un `valid`).
+    /// Dos casos distintos:
+    /// - **Base no abierta** (`None`) → `false`, no se rompe el reset legítimo de
+    ///   una cuenta de sólo contactos o calendario. Esto incluye el **llavero
+    ///   bloqueado**: al bloquearse, la vuelta de la tabla cierra las bases
+    ///   encendidas, así que la entrada queda sin `store`. Residual asumido
+    ///   (`vasak-accounts#198`): un reset sin `store.email` puede llevarse anclas
+    ///   inertes de una base que no estaba abierta; la dirección sigue fail-safe
+    ///   (perder anclas sólo reduce la confianza, nunca fabrica un `valid`).
+    /// - **Base abierta** → se cuenta lo que diga la consulta, y si **falla** con
+    ///   la base abierta (estado anómalo: la tabla nace con la base) se falla
+    ///   cerrado (`unwrap_or(true)`): no se borran anclas sin el permiso por no
+    ///   haber podido descartarlas. Sólo el caso «ni se pudo mirar» de arriba
+    ///   queda exento.
     fn reset_destroys_confirmed_anchors(inner: &Inner, account_id: &str) -> bool {
         inner
             .entries
             .get(account_id)
             .and_then(|entry| entry.store.as_ref())
-            .map(|store| store.has_smime_trust_anchors().unwrap_or(false))
+            .map(|store| store.has_smime_trust_anchors().unwrap_or(true))
             .unwrap_or(false)
     }
 
