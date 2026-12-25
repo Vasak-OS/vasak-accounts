@@ -669,7 +669,8 @@ impl Inner {
     }
 
     /// Sube el contador de ciclo de vida de una cuenta: se llama al confirmar un
-    /// `clear`/`set_enabled`, bajo la cerradura.
+    /// `clear`/`set_enabled` y al rehacer la base vacía en `bring_account`, bajo la
+    /// cerradura.
     fn bump_reset_epoch(&mut self, account_id: &str) {
         *self.reset_epochs.entry(account_id.to_string()).or_default() += 1;
     }
