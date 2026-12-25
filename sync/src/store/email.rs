@@ -223,20 +223,31 @@ pub enum Applied {
 
 /// Cierra la ventana TOCTOU entre el snapshot de anclas S/MIME de un lote de
 /// sync y la escritura de sus cuerpos bajo el lock. Si la generación dedicada
-/// del conjunto de anclas ([`SMIME_ANCHOR_AREA`]) cambió respecto de la que el
-/// lote leyó junto a su snapshot, un `add`/`remove` de ancla se coló mientras
-/// los cuerpos bajaban por red: el conjunto ya no es el que el lote usó para
+/// del conjunto de anclas ([`SMIME_ANCHOR_AREA`]) subió respecto de la que el
+/// lote leyó junto a su snapshot, un `remove` de ancla se coló mientras los
+/// cuerpos bajaban por red: el conjunto ya no es el que el lote usó para
 /// verificar. En ese caso se re-corre la **misma degradación sobre-amplia** que
 /// hace `remove_smime_trust_anchor` —todo `smime_status = 1 → 0`—, que al correr
 /// *después* de escribir los cuerpos del lote alcanza también a los veredictos
 /// «válido» recién insertados contra las anclas obsoletas. Fail-safe: sólo
 /// degrada (decisión #2). Si no cambió, no toca nada.
+///
+/// `anchor_generation_at_snapshot` es `None` cuando el snapshot **no se pudo
+/// leer** (p. ej. el llavero se cerró un instante): ahí el lote verificó contra
+/// una lista de anclas vacía y por tanto no escribió ningún `smime_status = 1`,
+/// así que no hay nada rancio que degradar y —crucialmente— no hay evidencia de
+/// que las anclas hayan cambiado. Degradar ahí borraría veredictos cacheados de
+/// toda la cuenta ante un fallo transitorio, un falso negativo permanente que el
+/// caso base no tenía. Por eso un snapshot ausente se salta la revalidación.
 fn revalidate_smime_anchors(
     transaction: &Transaction,
-    anchor_generation_at_snapshot: u64,
+    anchor_generation_at_snapshot: Option<u64>,
 ) -> Result<(), StoreError> {
+    let Some(snapshot) = anchor_generation_at_snapshot else {
+        return Ok(());
+    };
     let current = read_generation(transaction, SMIME_ANCHOR_AREA)?;
-    if current != anchor_generation_at_snapshot {
+    if current != snapshot {
         transaction
             .execute(
                 "UPDATE message_bodies SET smime_status = 0 WHERE smime_status = 1",
@@ -824,20 +835,22 @@ impl Store {
     ///
     /// `anchor_generation_at_snapshot` es la generación del conjunto de anclas
     /// S/MIME ([`SMIME_ANCHOR_AREA`]) **leída junto al snapshot de anclas** con
-    /// que el lote verificó las firmas (ver `email_sync::prefetch_bodies`). Entre
-    /// ese snapshot y esta escritura los cuerpos bajaron por red **sin el lock**,
-    /// así que un `remove`/`add` de ancla pudo colarse: ventana TOCTOU. Ya bajo el
-    /// lock, si la generación cambió respecto del snapshot, el conjunto de anclas
-    /// no es el que el lote usó, y se re-corre —en esta misma transacción, después
-    /// de escribir los cuerpos— la **misma degradación sobre-amplia** que hace
-    /// `remove_smime_trust_anchor` (`smime_status = 1 → 0`), de modo que un
-    /// veredicto «válido» recién insertado contra anclas obsoletas no sobreviva.
-    /// Fail-safe: sólo degrada (decisión #2), su único costo son falsos negativos
-    /// que el próximo re-fetch del cuerpo reconstruye.
+    /// que el lote verificó las firmas (ver `email_sync::prefetch_bodies`), o
+    /// `None` si ese snapshot no se pudo leer. Entre el snapshot y esta escritura
+    /// los cuerpos bajaron por red **sin el lock**, así que un `remove` de ancla
+    /// pudo colarse: ventana TOCTOU. Ya bajo el lock, si la generación subió
+    /// respecto del snapshot, el conjunto de anclas no es el que el lote usó, y se
+    /// re-corre —en esta misma transacción, después de escribir los cuerpos— la
+    /// **misma degradación sobre-amplia** que hace `remove_smime_trust_anchor`
+    /// (`smime_status = 1 → 0`), de modo que un veredicto «válido» recién insertado
+    /// contra anclas obsoletas no sobreviva. Con `None` (snapshot ausente) no se
+    /// revalida: ver [`revalidate_smime_anchors`]. Fail-safe: sólo degrada
+    /// (decisión #2), su único costo son falsos negativos que el próximo re-fetch
+    /// del cuerpo reconstruye.
     pub fn store_opened(
         &mut self,
         opened: Vec<(MessageBodyRow, Vec<MessageAttachmentRow>)>,
-        anchor_generation_at_snapshot: u64,
+        anchor_generation_at_snapshot: Option<u64>,
     ) -> Result<(), StoreError> {
         if opened.is_empty() {
             return Ok(());
@@ -1749,7 +1762,7 @@ mod tests {
         store.take_changes();
         let before = pin_generation(&store);
 
-        store.store_opened(opened, 0).unwrap();
+        store.store_opened(opened, Some(0)).unwrap();
 
         assert_eq!(generation(&store), before + 1);
         assert_eq!(store.take_changes().len(), 1);
@@ -1772,7 +1785,7 @@ mod tests {
         assert!(store.messages_without_body(inbox, 10).unwrap().is_empty());
 
         // Nada que guardar: nada se escribe ni se avisa.
-        store.store_opened(Vec::new(), 0).unwrap();
+        store.store_opened(Vec::new(), None).unwrap();
         assert_eq!(generation(&store), before + 1);
     }
 

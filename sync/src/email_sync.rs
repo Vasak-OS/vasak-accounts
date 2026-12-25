@@ -1183,14 +1183,23 @@ where
     //
     // La generación del conjunto de anclas se lee **junto** a las anclas (atómico):
     // los cuerpos bajan por red sin el lock, así que entre este snapshot y la
-    // escritura final un `add`/`remove` de ancla puede colarse (ventana TOCTOU).
-    // `store_opened` la re-chequea bajo el lock y re-degrada si cambió, para no dejar
+    // escritura final un `remove` de ancla puede colarse (ventana TOCTOU).
+    // `store_opened` la re-chequea bajo el lock y re-degrada si subió, para no dejar
     // un «válido» calculado contra anclas ya obsoletas (vasak-accounts#205).
-    let (anchor_ders, anchor_generation) = manager
-        .smime_anchors_with_generation(account_id)
-        .await
-        .unwrap_or_default();
-    let smime_anchors = crate::smime_sign::TrustAnchor::from_ders(&anchor_ders);
+    //
+    // Si la lectura falla (p. ej. el llavero se cerró un instante), las anclas
+    // quedan vacías —el lote nunca marcará «válido», honesto— y la generación va
+    // como `None`: snapshot ausente, no un `0` que `store_opened` confundiría con
+    // «la generación bajó» y usaría para degradar toda la cuenta sin que ningún
+    // ancla haya cambiado (ver `Store::store_opened`).
+    let (smime_anchors, anchor_generation) =
+        match manager.smime_anchors_with_generation(account_id).await {
+            Ok((anchor_ders, generation)) => (
+                crate::smime_sign::TrustAnchor::from_ders(&anchor_ders),
+                Some(generation),
+            ),
+            Err(_) => (crate::smime_sign::TrustAnchor::from_ders(&[]), None),
+        };
     let mut opened = Vec::with_capacity(pending.len());
     for (message_id, uid) in pending {
         let Ok(uid) = u32::try_from(uid) else {
