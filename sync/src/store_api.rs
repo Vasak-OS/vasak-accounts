@@ -2237,11 +2237,15 @@ impl<K: KeySource> StoreApi<K> {
     /// `area_account(EMAIL_AREA)` que falla es «conocida y sin correo», no un
     /// argumento inválido; cualquier otro error del almacén falla cerrado.
     ///
-    /// Un borde fail-safe conocido: si una cuenta **pierde** el área de correo
-    /// pero conserva su base (el usuario reconfigura y deja sólo contactos o
-    /// calendario), las anclas que tuviera quedan inertes en disco y un reset las
-    /// borra sin pedir `store.email`. No es explotable —lo dispara el usuario, no
-    /// quien llama— y sin correo esas anclas ya no gobiernan ninguna validación.
+    /// Una cuenta que **pierde** el área de correo pero conserva su base (el
+    /// usuario reconfigura y deja sólo contactos o calendario) puede guardar
+    /// anclas inertes en disco. Para que un reset no las borre sin permiso,
+    /// `clear`/`set_enabled` no se quedan con el área: bajo su cerradura miran la
+    /// base abierta y, si confirman anclas, exigen `store.email` igual. El borde
+    /// que queda —sólo con el **llavero bloqueado**, donde la base no se puede
+    /// abrir para confirmar— se asume y se documenta en
+    /// `StoreManager::reset_destroys_confirmed_anchors`: fail-safe, no explotable
+    /// por quien llama.
     ///
     /// Fail-closed: se llama **después** de `admit_control` —igual que el permiso
     /// de área en `RequestSync`—, y un error del servicio de permisos cuenta como

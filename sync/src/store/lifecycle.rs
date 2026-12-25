@@ -1042,10 +1042,11 @@ impl<K: KeySource> StoreManager<K> {
     /// `email_authorized` cierra la carrera del permiso `store.email` de apagar
     /// (`vasak-accounts#198`): el llamante del bus lo pone en `false` cuando la
     /// cuenta no tenía correo al pedirlo —y por eso no pidió el permiso—. Apagar
-    /// borra la base y con ella las anclas S/MIME, así que si la cuenta **ahora**
-    /// —bajo esta misma cerradura, que es la que decide el borrado— tiene correo,
-    /// se rechaza con `PermissionRequired` sin tocar nada. Con el permiso
-    /// concedido, o al encender (no destruye anclas), se pasa `true`.
+    /// borra la base y con ella las anclas S/MIME, así que sin el permiso se
+    /// rechaza con `PermissionRequired` —sin tocar nada— si la cuenta **ahora**,
+    /// bajo esta misma cerradura, tiene correo, o si conserva anclas inertes que
+    /// el borrado destruiría (ver [`Self::reset_destroys_confirmed_anchors`]). Con
+    /// el permiso concedido, o al encender (no destruye anclas), se pasa `true`.
     pub async fn set_enabled(
         &self,
         account_id: &str,
@@ -1055,9 +1056,10 @@ impl<K: KeySource> StoreManager<K> {
         paths::validate_account_id(account_id)?;
         let mut inner = self.inner.lock().await;
         Self::require_listed(&inner, account_id)?;
-        // Apagar sin el permiso sólo se permite si la cuenta sigue sin correo:
-        // la exención se decidió afuera de la cerradura y pudo quedar vieja.
-        if !enabled && !email_authorized && inner.has_area(EMAIL_AREA, account_id) {
+        // Apagar sin el permiso sólo se permite si la cuenta sigue sin correo y
+        // sin anclas que el borrado destruiría: la exención se decidió afuera de
+        // la cerradura y pudo quedar vieja (`vasak-accounts#198`).
+        if !enabled && !email_authorized && Self::reset_needs_email(&inner, account_id) {
             return Err(StoreError::PermissionRequired);
         }
         let locations = self.locations()?;
@@ -1095,13 +1097,15 @@ impl<K: KeySource> StoreManager<K> {
     /// `email_authorized` cierra la carrera del permiso `store.email` de vaciar
     /// (`vasak-accounts#198`), igual que en [`Self::set_enabled`]: en `false` —el
     /// llamante del bus no pidió el permiso porque la cuenta no tenía correo—, si
-    /// la cuenta **ahora**, bajo esta cerradura, tiene correo, se rechaza con
+    /// la cuenta **ahora**, bajo esta cerradura, tiene correo, o conserva anclas
+    /// inertes que el borrado destruiría (ver
+    /// [`Self::reset_destroys_confirmed_anchors`]), se rechaza con
     /// `PermissionRequired` sin tocar la base. Con el permiso concedido, `true`.
     pub async fn clear(&self, account_id: &str, email_authorized: bool) -> Result<(), StoreError> {
         paths::validate_account_id(account_id)?;
         let mut inner = self.inner.lock().await;
         Self::require_listed(&inner, account_id)?;
-        if !email_authorized && inner.has_area(EMAIL_AREA, account_id) {
+        if !email_authorized && Self::reset_needs_email(&inner, account_id) {
             return Err(StoreError::PermissionRequired);
         }
         let locations = self.locations()?;
@@ -1116,6 +1120,40 @@ impl<K: KeySource> StoreManager<K> {
             self.run(&mut inner, Some(account_id)).await;
         }
         Ok(())
+    }
+
+    /// Bajo la cerradura ya tomada: ¿un reset sin `store.email` necesita el
+    /// permiso? Lo necesita si la cuenta **ahora** tiene área de correo, o si
+    /// —aun sin ella— conserva anclas S/MIME inertes que el borrado destruiría
+    /// (ver [`Self::reset_destroys_confirmed_anchors`]). La exención «sin correo»
+    /// se decidió afuera de esta cerradura y pudo quedar vieja, así que acá es
+    /// donde se revalida, atómica con el borrado (`vasak-accounts#198`).
+    fn reset_needs_email(inner: &Inner, account_id: &str) -> bool {
+        inner.has_area(EMAIL_AREA, account_id)
+            || Self::reset_destroys_confirmed_anchors(inner, account_id)
+    }
+
+    /// ¿El borrado de esta cuenta destruiría anclas S/MIME que se pueden
+    /// **confirmar** bajo la cerradura ya tomada? Lee la base abierta en memoria
+    /// —su conexión ya tiene la clave aplicada, no vuelve a tocar el llavero— y
+    /// pregunta si hay alguna ancla.
+    ///
+    /// Sólo cuenta lo confirmado. Si la base no está abierta no se puede mirar, y
+    /// eso incluye el caso del **llavero bloqueado**: al bloquearse, la vuelta de
+    /// la tabla cierra las bases encendidas, así que la entrada queda sin `store`.
+    /// En esa situación —o si la consulta falla— se devuelve `false`: no se rompe
+    /// el reset legítimo de una cuenta de sólo contactos o calendario por no poder
+    /// confirmar sus anclas. Residual asumido (`vasak-accounts#198`): con el
+    /// llavero bloqueado, un reset sin `store.email` puede llevarse anclas inertes
+    /// cuya base no estaba abierta; la dirección sigue fail-safe (perder anclas
+    /// sólo reduce la confianza, nunca fabrica un `valid`).
+    fn reset_destroys_confirmed_anchors(inner: &Inner, account_id: &str) -> bool {
+        inner
+            .entries
+            .get(account_id)
+            .and_then(|entry| entry.store.as_ref())
+            .map(|store| store.has_smime_trust_anchors().unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// Enciende un área de una cuenta, si tiene algo de esa área que
