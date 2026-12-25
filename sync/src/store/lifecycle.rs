@@ -5137,6 +5137,34 @@ mod tests {
         assert!(f.paths("cuenta").dir.exists(), "la base no se tocó");
     }
 
+    /// Gemela de la de vaciar: apagar es el otro camino del mismo reset, y con la
+    /// consulta de anclas rota con la base abierta también se falla cerrado, sin
+    /// guardar el apagado ni tocar la base ni la clave.
+    #[tokio::test]
+    async fn apagar_una_cuenta_sin_correo_con_la_consulta_de_anclas_rota_falla_cerrado() {
+        let f = listed_with("ancla-consulta-rota-apagar", &["contacts", "calendar"]).await;
+        let key = f.key("cuenta").expect("la cuenta tiene clave");
+        let connection = super::super::open_connection(&f.paths("cuenta").db_to_open().unwrap())
+            .expect("abre la misma base en disco");
+        super::super::apply_key(&connection, &key).unwrap();
+        connection
+            .execute_batch("PRAGMA cipher_compatibility = 4; DROP TABLE smime_trust_anchors;")
+            .unwrap();
+        drop(connection);
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+
+        let result = f.manager.set_enabled("cuenta", false, false).await;
+
+        assert!(matches!(result, Err(StoreError::PermissionRequired)));
+        assert!(
+            f.settings().is_enabled("cuenta"),
+            "no se tenía que guardar enabled=false"
+        );
+        assert!(f.paths("cuenta").dir.exists(), "la base no se tocó");
+        assert_eq!(f.key("cuenta").unwrap(), key, "ni la clave");
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+    }
+
     #[tokio::test]
     async fn vaciar_una_cuenta_de_solo_contactos_sin_anclas_procede_sin_permiso() {
         let f = listed_with("sin-anclas", &["contacts", "calendar"]).await;
