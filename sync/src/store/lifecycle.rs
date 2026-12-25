@@ -2826,6 +2826,69 @@ mod tests {
         assert_eq!(f.state("cuenta").await, StoreState::Rebuilt);
     }
 
+    /// Lista «cuenta» y «otra», y comprueba que la base de «cuenta» se abrió.
+    async fn list_account_and_another(f: &Fixture) {
+        f.list(listing(&["cuenta", "otra"])).await;
+        assert!(f.paths("cuenta").db_exists().unwrap());
+    }
+
+    /// **La poda sube el epoch (`vasak-accounts#198`).** Un `ClearStore` espera el
+    /// permiso con el epoch capturado; mientras, la cuenta se confirma ida y la
+    /// poda borra su base, y después reaparece con el mismo identificador
+    /// (`require_listed` la vuelve a aceptar). El reset que se reanuda no es lo
+    /// que se pidió sobre esa base nueva: tiene que dar `Stale` y no borrarla.
+    #[tokio::test]
+    async fn un_vaciado_con_permiso_pendiente_no_borra_la_base_de_una_cuenta_podada_que_reaparece()
+    {
+        let f = Fixture::new("epoch-poda-clear");
+        list_account_and_another(&f).await;
+        let captured = f.manager.lifecycle_epoch("cuenta").await;
+
+        f.list(listing(&["otra"])).await;
+        f.list_after_a_round(listing(&["otra"])).await;
+        assert!(
+            !f.paths("cuenta").dir.exists(),
+            "la poda tenía que borrarla"
+        );
+        f.list_after_a_round(listing(&["cuenta", "otra"])).await;
+        assert!(f.paths("cuenta").db_exists().unwrap());
+
+        let result = f.manager.clear("cuenta", true, Some(captured)).await;
+        assert!(
+            matches!(result, Err(StoreError::Stale)),
+            "tenía que dar Stale: {result:?}"
+        );
+        assert!(f.paths("cuenta").db_exists().unwrap());
+    }
+
+    /// Lo mismo para apagar: el `SetStoreEnabled(false)` pendiente no apaga la
+    /// cuenta que la poda borró y que reapareció.
+    #[tokio::test]
+    async fn un_apagado_con_permiso_pendiente_no_toca_una_cuenta_podada_que_reaparece() {
+        let f = Fixture::new("epoch-poda-apagar");
+        list_account_and_another(&f).await;
+        let captured = f.manager.lifecycle_epoch("cuenta").await;
+
+        f.list(listing(&["otra"])).await;
+        f.list_after_a_round(listing(&["otra"])).await;
+        assert!(
+            !f.paths("cuenta").dir.exists(),
+            "la poda tenía que borrarla"
+        );
+        f.list_after_a_round(listing(&["cuenta", "otra"])).await;
+
+        let result = f
+            .manager
+            .set_enabled("cuenta", false, true, Some(captured))
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Stale)),
+            "tenía que dar Stale: {result:?}"
+        );
+        assert!(f.settings().is_enabled("cuenta"));
+        assert!(f.paths("cuenta").db_exists().unwrap());
+    }
+
     // ── La colección del llavero ────────────────────────────────────────────
 
     /// Si la identidad de la colección no se pudo leer, la vuelta no crea ni
