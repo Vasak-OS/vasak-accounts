@@ -395,7 +395,7 @@ async fn clear_store_borra_la_copia_del_servidor() {
     let (_, raw) = f.server_copy("a.ics").await;
     assert!(raw.is_some(), "la copia del servidor se guardó");
 
-    f.manager.clear(ACCOUNT, true).await.unwrap();
+    f.manager.clear(ACCOUNT, true, None).await.unwrap();
     // La base se rehizo vacía: ni la op ni su copia.
     assert_eq!(f.pending().await, 0);
     assert_eq!(f.server_copy("a.ics").await, (None, None));
@@ -602,7 +602,7 @@ async fn clear_store_vacia_la_cola() {
         .await;
     assert_eq!(f.pending().await, 1);
 
-    f.manager.clear(ACCOUNT, true).await.unwrap();
+    f.manager.clear(ACCOUNT, true, None).await.unwrap();
     // La base se rehizo vacía (la cuenta sigue encendida): sin ops.
     assert_eq!(f.pending().await, 0);
 }
@@ -617,9 +617,15 @@ async fn apagar_el_almacen_vacia_la_cola() {
         .await;
     assert_eq!(f.pending().await, 1);
 
-    f.manager.set_enabled(ACCOUNT, false, true).await.unwrap();
+    f.manager
+        .set_enabled(ACCOUNT, false, true, None)
+        .await
+        .unwrap();
     // Apagada y vuelta a encender: la base se rehace vacía, sin ops.
-    f.manager.set_enabled(ACCOUNT, true, true).await.unwrap();
+    f.manager
+        .set_enabled(ACCOUNT, true, true, None)
+        .await
+        .unwrap();
     assert!(f.manager.prepare_for_sync(CALENDAR_AREA, ACCOUNT).await);
     assert_eq!(f.pending().await, 0);
 }

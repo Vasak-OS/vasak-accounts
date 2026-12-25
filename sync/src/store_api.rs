@@ -662,6 +662,11 @@ impl<K: KeySource> StoreApi<K> {
             ControlAction::Disable
         };
         self.admit_control(&header, &account_id, action).await?;
+        // El ciclo de vida de la cuenta, capturado antes de la espera del permiso:
+        // el almacén rechaza como `Stale` si otra transición recreó o borró la base
+        // mientras se preguntaba —p. ej. un encendido que adelanta a este apagado
+        // pendiente— (`vasak-accounts#198`).
+        let epoch = self.manager.lifecycle_epoch(&account_id).await;
         // Apagar borra la base de la cuenta y, con ella, las anclas de confianza
         // S/MIME: pide `store.email` si la cuenta tiene correo
         // (`vasak-accounts#198`). Encender crea una base vacía nueva, sin anclas
@@ -672,10 +677,26 @@ impl<K: KeySource> StoreApi<K> {
         } else {
             self.authorize_store_reset(&header, &account_id).await?
         };
-        let result = self
+        let mut result = self
             .manager
-            .set_enabled(&account_id, enabled, email_authorized)
+            .set_enabled(&account_id, enabled, email_authorized, Some(epoch))
             .await;
+        // Igual que en `ClearStore`: una cuenta sin área de correo con anclas
+        // inertes necesita `store.email` para apagarse; se pide y se reintenta
+        // autorizado (`vasak-accounts#198`).
+        if !email_authorized && matches!(result, Err(StoreError::PermissionRequired)) {
+            let name = self
+                .manager
+                .account_display_name(&account_id)
+                .await
+                .unwrap_or_default();
+            let retry_epoch = self.manager.lifecycle_epoch(&account_id).await;
+            self.authorize(&header, EMAIL_RESOURCE, &name).await?;
+            result = self
+                .manager
+                .set_enabled(&account_id, enabled, true, Some(retry_epoch))
+                .await;
+        }
         let _ = Self::status_changed(&emitter).await;
         result.map_err(reset_error)
     }
@@ -870,12 +891,37 @@ impl<K: KeySource> StoreApi<K> {
     ) -> zbus::fdo::Result<()> {
         self.admit_control(&header, &account_id, ControlAction::Clear)
             .await?;
+        // El ciclo de vida de la cuenta, capturado **antes** de la espera del
+        // permiso: el almacén lo revalida bajo su cerradura y rechaza el vaciado
+        // como `Stale` si otra transición recreó o borró la base mientras se
+        // preguntaba (`vasak-accounts#198`).
+        let epoch = self.manager.lifecycle_epoch(&account_id).await;
         // Vaciar rehace la base vacía y, con ella, borra las anclas de confianza
         // S/MIME: pide `store.email` si la cuenta tiene correo
         // (`vasak-accounts#198`). El almacén revalida ese «sin correo» bajo su
         // cerradura antes de borrar nada.
         let email_authorized = self.authorize_store_reset(&header, &account_id).await?;
-        let result = self.manager.clear(&account_id, email_authorized).await;
+        let mut result = self
+            .manager
+            .clear(&account_id, email_authorized, Some(epoch))
+            .await;
+        // Una cuenta sin área de correo pero con anclas inertes en su base abierta:
+        // no se pidió `store.email` arriba, pero el almacén lo exige. Se pide ahora
+        // —sin encender el correo—, se recaptura el ciclo de vida antes de la
+        // espera, y se reintenta autorizado (`vasak-accounts#198`).
+        if !email_authorized && matches!(result, Err(StoreError::PermissionRequired)) {
+            let name = self
+                .manager
+                .account_display_name(&account_id)
+                .await
+                .unwrap_or_default();
+            let retry_epoch = self.manager.lifecycle_epoch(&account_id).await;
+            self.authorize(&header, EMAIL_RESOURCE, &name).await?;
+            result = self
+                .manager
+                .clear(&account_id, true, Some(retry_epoch))
+                .await;
+        }
         if result.is_ok() {
             self.manager.announce_cleared(&account_id).await;
             for area in SYNCED_AREAS {
@@ -2242,8 +2288,9 @@ impl<K: KeySource> StoreApi<K> {
     /// anclas inertes en disco. Para que un reset no las borre sin permiso,
     /// `clear`/`set_enabled` no se quedan con el área: bajo su cerradura miran la
     /// base abierta y, si confirman anclas, exigen `store.email` igual. El borde
-    /// que queda —sólo con el **llavero bloqueado**, donde la base no se puede
-    /// abrir para confirmar— se asume y se documenta en
+    /// que queda —con **cualquier base no abierta** (llavero bloqueado, error al
+    /// abrirla, colección cambiada), donde no se pueden confirmar anclas; el
+    /// llavero bloqueado es un caso— se asume y se documenta en
     /// `StoreManager::reset_destroys_confirmed_anchors`: fail-safe, no explotable
     /// por quien llama.
     ///
@@ -5262,7 +5309,7 @@ mod tests {
     async fn encender_la_cuenta_no_pide_store_email() {
         let mut api = Api::new("api-encender", vec![account("cuenta", false)], Answer::Deny).await;
         api.manager
-            .set_enabled("cuenta", false, true)
+            .set_enabled("cuenta", false, true, None)
             .await
             .unwrap();
         let (client, _service) = api.client(":1.7").await;

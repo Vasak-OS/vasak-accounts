@@ -645,6 +645,14 @@ struct Inner {
     /// nombre que les puso la persona.
     area_accounts: BTreeMap<&'static str, BTreeMap<String, String>>,
     entries: BTreeMap<String, Entry>,
+    /// El contador de ciclo de vida de cada cuenta: sube en cada transición que
+    /// crea o destruye su base (`clear`, `set_enabled`). Cierra las carreras de
+    /// `vasak-accounts#198` entre pedir el permiso de un reset y ejecutarlo: el
+    /// handler lo captura **antes** de la espera del permiso y el reset lo
+    /// revalida bajo esta cerradura; si subió, otra transición pasó en el medio y
+    /// el reset quedó obsoleto. Monótono y **no se poda en el relistado**: una
+    /// cuenta que sale y vuelve no debe reusar un contador viejo.
+    reset_epochs: BTreeMap<String, u64>,
 }
 
 impl Inner {
@@ -652,6 +660,17 @@ impl Inner {
         self.syncable
             .get(area)
             .is_some_and(|ids| ids.contains(account_id))
+    }
+
+    /// El contador de ciclo de vida de una cuenta (0 si nunca tuvo transición).
+    fn reset_epoch(&self, account_id: &str) -> u64 {
+        self.reset_epochs.get(account_id).copied().unwrap_or(0)
+    }
+
+    /// Sube el contador de ciclo de vida de una cuenta: se llama al confirmar un
+    /// `clear`/`set_enabled`, bajo la cerradura.
+    fn bump_reset_epoch(&mut self, account_id: &str) {
+        *self.reset_epochs.entry(account_id.to_string()).or_default() += 1;
     }
 
     fn has_area(&self, area: &str, account_id: &str) -> bool {
@@ -1047,15 +1066,29 @@ impl<K: KeySource> StoreManager<K> {
     /// bajo esta misma cerradura, tiene correo, o si conserva anclas inertes que
     /// el borrado destruiría (ver [`Self::reset_destroys_confirmed_anchors`]). Con
     /// el permiso concedido, o al encender (no destruye anclas), se pasa `true`.
+    ///
+    /// `expected_epoch` cierra la carrera entre pedir el permiso y ejecutar
+    /// (`vasak-accounts#198`): el handler captura [`Self::lifecycle_epoch`]
+    /// **antes** de la espera del permiso y lo pasa acá; si bajo esta cerradura el
+    /// contador de ciclo de vida de la cuenta ya no es ese, otra transición (otro
+    /// reset, un encendido) recreó o borró la base en el medio y la operación
+    /// quedó obsoleta: `Stale`, sin tocar nada. `None` salta el chequeo (llamadas
+    /// internas y de prueba). Al confirmar, sube el contador.
     pub async fn set_enabled(
         &self,
         account_id: &str,
         enabled: bool,
         email_authorized: bool,
+        expected_epoch: Option<u64>,
     ) -> Result<(), StoreError> {
         paths::validate_account_id(account_id)?;
         let mut inner = self.inner.lock().await;
         Self::require_listed(&inner, account_id)?;
+        if let Some(expected) = expected_epoch {
+            if inner.reset_epoch(account_id) != expected {
+                return Err(StoreError::Stale);
+            }
+        }
         // Apagar sin el permiso sólo se permite si la cuenta sigue sin correo y
         // sin anclas que el borrado destruiría: la exención se decidió afuera de
         // la cerradura y pudo quedar vieja (`vasak-accounts#198`).
@@ -1076,6 +1109,7 @@ impl<K: KeySource> StoreManager<K> {
 
         if enabled {
             self.run(&mut inner, Some(account_id)).await;
+            inner.bump_reset_epoch(account_id);
             return Ok(());
         }
 
@@ -1085,6 +1119,9 @@ impl<K: KeySource> StoreManager<K> {
             .remove_store(locations, &mut settings, account_id, unlocked)
             .await;
         inner.entry(account_id).set(StoreState::Disabled, "");
+        if removed.is_ok() {
+            inner.bump_reset_epoch(account_id);
+        }
         removed
     }
 
@@ -1101,10 +1138,26 @@ impl<K: KeySource> StoreManager<K> {
     /// inertes que el borrado destruiría (ver
     /// [`Self::reset_destroys_confirmed_anchors`]), se rechaza con
     /// `PermissionRequired` sin tocar la base. Con el permiso concedido, `true`.
-    pub async fn clear(&self, account_id: &str, email_authorized: bool) -> Result<(), StoreError> {
+    ///
+    /// `expected_epoch` cierra la carrera entre pedir el permiso y ejecutar, igual
+    /// que en [`Self::set_enabled`]: si bajo esta cerradura el ciclo de vida de la
+    /// cuenta ya no es el capturado antes de la espera, otra transición recreó o
+    /// borró la base en el medio y se rechaza con `Stale` sin tocar nada. `None`
+    /// salta el chequeo. Al confirmar, sube el contador (`vasak-accounts#198`).
+    pub async fn clear(
+        &self,
+        account_id: &str,
+        email_authorized: bool,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), StoreError> {
         paths::validate_account_id(account_id)?;
         let mut inner = self.inner.lock().await;
         Self::require_listed(&inner, account_id)?;
+        if let Some(expected) = expected_epoch {
+            if inner.reset_epoch(account_id) != expected {
+                return Err(StoreError::Stale);
+            }
+        }
         if !email_authorized && Self::reset_needs_email(&inner, account_id) {
             return Err(StoreError::PermissionRequired);
         }
@@ -1119,6 +1172,7 @@ impl<K: KeySource> StoreManager<K> {
         if inner.wanted.contains(account_id) {
             self.run(&mut inner, Some(account_id)).await;
         }
+        inner.bump_reset_epoch(account_id);
         Ok(())
     }
 
@@ -1346,6 +1400,33 @@ impl<K: KeySource> StoreManager<K> {
     /// Una cuenta del último listado bueno, para los comandos que la nombran.
     pub async fn is_known(&self, account_id: &str) -> bool {
         Self::require_listed(&*self.inner.lock().await, account_id).is_ok()
+    }
+
+    /// El contador de ciclo de vida de una cuenta, para capturarlo **antes** de
+    /// pedir el permiso de un reset y pasárselo después a [`Self::clear`] /
+    /// [`Self::set_enabled`], que lo revalidan bajo la cerradura y cierran la
+    /// carrera entre el pedido y el borrado (`vasak-accounts#198`). Toma la
+    /// cerradura un instante y la suelta: no se sostiene a través de la espera del
+    /// permiso.
+    pub async fn lifecycle_epoch(&self, account_id: &str) -> u64 {
+        self.inner.lock().await.reset_epoch(account_id)
+    }
+
+    /// El nombre que le puso la persona a una cuenta, para el diálogo de permiso,
+    /// **sin depender de un área en particular**: es el mismo en todas, así que
+    /// devuelve el primero que encuentra. `None` si la cuenta no está en el último
+    /// listado o no tiene almacén. Lo usa el reintento de un reset sobre una
+    /// cuenta sin área de correo que conserva anclas (`vasak-accounts#198`), donde
+    /// `area_account(EMAIL_AREA)` no sirve para el nombre.
+    pub async fn account_display_name(&self, account_id: &str) -> Option<String> {
+        let inner = self.inner.lock().await;
+        SYNCED_AREAS.iter().find_map(|area| {
+            inner
+                .area_accounts
+                .get(*area)
+                .and_then(|ids| ids.get(account_id))
+                .cloned()
+        })
     }
 
     /// Lo que hace falta saber para leer un área de una cuenta: cómo se llama
@@ -2999,7 +3080,7 @@ mod tests {
         f.manager.refresh().await;
         assert_eq!(f.state("cuenta").await, StoreState::Unavailable);
 
-        f.manager.clear("cuenta", true).await.unwrap();
+        f.manager.clear("cuenta", true, None).await.unwrap();
         assert_eq!(f.state("cuenta").await, StoreState::Open);
         assert_eq!(
             f.settings()
@@ -3285,7 +3366,10 @@ mod tests {
         let status = manager.status().await;
         assert_eq!(status.accounts[0].state, StoreState::Unavailable);
         assert!(keys.state().stored.is_empty());
-        assert!(manager.set_enabled("cuenta", false, true).await.is_err());
+        assert!(manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .is_err());
     }
 
     // ── Las cuentas que se van ──────────────────────────────────────────────
@@ -3673,7 +3757,7 @@ mod tests {
     async fn un_listado_vacio_aislado_no_borra_nada() {
         let f = Fixture::new("vacio-aislado");
         f.list(listing(&["a", "b"])).await;
-        f.manager.set_enabled("a", true, true).await.unwrap();
+        f.manager.set_enabled("a", true, true, None).await.unwrap();
         assert_eq!(footprint(&f, "a"), (true, true, true));
 
         f.list(listing(&[])).await;
@@ -3718,7 +3802,7 @@ mod tests {
     async fn la_desconexion_real_se_lleva_la_base_y_la_clave() {
         let f = Fixture::new("desconexion");
         f.list(listing(&["a", "b"])).await;
-        f.manager.set_enabled("b", true, true).await.unwrap();
+        f.manager.set_enabled("b", true, true, None).await.unwrap();
 
         f.list(listing(&["a"])).await;
         assert_eq!(footprint(&f, "b"), (true, true, true), "falta una vez");
@@ -3803,7 +3887,7 @@ mod tests {
             f.paths("b").db_exists().unwrap(),
             "la ausencia empieza recién en el último listado"
         );
-        assert!(f.manager.set_enabled("a", true, true).await.is_ok());
+        assert!(f.manager.set_enabled("a", true, true, None).await.is_ok());
     }
 
     /// La sospecha vive en memoria: un sync que arranca no sabe desde cuándo
@@ -3834,7 +3918,7 @@ mod tests {
     async fn la_clave_pendiente_de_una_cuenta_quitada_se_olvida_al_confirmar() {
         let f = Fixture::new("pendiente-quitada");
         f.list(listing(&["a", "b"])).await;
-        f.manager.set_enabled("b", false, true).await.unwrap();
+        f.manager.set_enabled("b", false, true, None).await.unwrap();
         assert!(f.settings().pending_key_deletions.contains("b"));
 
         f.list(listing(&["a"])).await;
@@ -3859,7 +3943,7 @@ mod tests {
         let f = Fixture::new("pendiente-bloqueado");
         f.list(listing(&["a", "b"])).await;
         f.keys.state().locked = true;
-        f.manager.clear("b", true).await.unwrap();
+        f.manager.clear("b", true, None).await.unwrap();
         assert!(f.settings().pending_key_deletions.contains("b"));
 
         f.list(listing(&["a"])).await;
@@ -3884,7 +3968,7 @@ mod tests {
         let f = Fixture::new("pendiente-mentiroso");
         f.list(listing(&["a", "b"])).await;
         f.keys.state().lose_deletes = true;
-        f.manager.set_enabled("b", false, true).await.unwrap();
+        f.manager.set_enabled("b", false, true, None).await.unwrap();
 
         f.list(listing(&["a"])).await;
         f.list_after_a_round(listing(&["a"])).await;
@@ -3914,7 +3998,10 @@ mod tests {
         let f = Fixture::new("apagar");
         f.list(listing(&["cuenta"])).await;
 
-        f.manager.set_enabled("cuenta", false, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
 
         assert!(!f.settings().is_enabled("cuenta"));
         assert!(f.key("cuenta").is_none(), "la clave se tenía que ir");
@@ -3933,7 +4020,10 @@ mod tests {
         assert_eq!(f.state("cuenta").await, StoreState::Disabled);
 
         // Encender la vuelve a crear, con otra clave.
-        f.manager.set_enabled("cuenta", true, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", true, true, None)
+            .await
+            .unwrap();
         assert_eq!(f.state("cuenta").await, StoreState::Open);
         assert!(f.settings().is_enabled("cuenta"));
     }
@@ -3945,7 +4035,7 @@ mod tests {
         let old_key = f.key("cuenta").unwrap();
         f.manager.request_sync("cuenta").await.unwrap();
 
-        f.manager.clear("cuenta", true).await.unwrap();
+        f.manager.clear("cuenta", true, None).await.unwrap();
 
         // Se borra al vaciar, y otra vez antes de crear la nueva: la cuenta
         // sigue anotada hasta tener clave nueva.
@@ -3968,7 +4058,7 @@ mod tests {
         let old_key = f.key("cuenta").unwrap();
 
         f.keys.state().locked = true;
-        f.manager.clear("cuenta", true).await.unwrap();
+        f.manager.clear("cuenta", true, None).await.unwrap();
         assert!(!f.paths("cuenta").dir.exists());
         assert!(
             f.key("cuenta").is_some(),
@@ -4000,7 +4090,7 @@ mod tests {
             state.lock_after_is_locked = true;
         }
 
-        f.manager.clear("cuenta", true).await.unwrap();
+        f.manager.clear("cuenta", true, None).await.unwrap();
         assert!(
             f.settings().pending_key_deletions.contains("cuenta"),
             "la cuenta tenía que quedar anotada"
@@ -4027,13 +4117,19 @@ mod tests {
         let old_key = f.key("cuenta").unwrap();
         f.keys.state().lose_deletes = true;
 
-        f.manager.set_enabled("cuenta", false, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
         assert!(f.settings().pending_key_deletions.contains("cuenta"));
         // Apagada sigue anotada: no tiene clave nueva.
         f.manager.refresh().await;
         assert!(f.settings().pending_key_deletions.contains("cuenta"));
 
-        f.manager.set_enabled("cuenta", true, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", true, true, None)
+            .await
+            .unwrap();
         assert_eq!(f.state("cuenta").await, StoreState::Open);
         assert_ne!(f.key("cuenta").unwrap(), old_key);
         assert!(f.settings().pending_key_deletions.is_empty());
@@ -4047,7 +4143,7 @@ mod tests {
         f.list(listing(&["cuenta"])).await;
         f.keys.state().fail_delete = true;
 
-        f.manager.clear("cuenta", true).await.unwrap();
+        f.manager.clear("cuenta", true, None).await.unwrap();
 
         assert!(!f.paths("cuenta").dir.exists());
         assert_eq!(f.state("cuenta").await, StoreState::Unavailable);
@@ -4071,7 +4167,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&victim, dir.join(".stores.json.tmp")).unwrap();
 
-        f.manager.set_enabled("cuenta", false, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&victim).unwrap(),
@@ -4142,7 +4241,7 @@ mod tests {
         assert_eq!(f.state("cuenta").await, StoreState::Unavailable);
         assert!(f.paths("cuenta").db_exists().unwrap());
         assert!(matches!(
-            f.manager.set_enabled("cuenta", false, true).await,
+            f.manager.set_enabled("cuenta", false, true, None).await,
             Err(StoreError::Settings(_))
         ));
         assert!(f.paths("cuenta").db_exists().unwrap());
@@ -4157,11 +4256,11 @@ mod tests {
     async fn apagar_o_vaciar_una_cuenta_que_no_esta_se_rechaza() {
         let f = Fixture::new("desconocidas");
         assert!(matches!(
-            f.manager.set_enabled("cuenta", false, true).await,
+            f.manager.set_enabled("cuenta", false, true, None).await,
             Err(StoreError::UnknownAccount(_))
         ));
         assert!(matches!(
-            f.manager.clear("cuenta", true).await,
+            f.manager.clear("cuenta", true, None).await,
             Err(StoreError::UnknownAccount(_))
         ));
         assert!(!f.locations().settings.exists());
@@ -4169,7 +4268,7 @@ mod tests {
         // Un listado que falló tampoco da cuentas conocidas.
         f.list(AccountListing::Failed).await;
         assert!(matches!(
-            f.manager.set_enabled("cuenta", false, true).await,
+            f.manager.set_enabled("cuenta", false, true, None).await,
             Err(StoreError::UnknownAccount(_))
         ));
 
@@ -4177,11 +4276,11 @@ mod tests {
         for i in 0..300 {
             let invented = format!("inventada{i}");
             assert!(matches!(
-                f.manager.set_enabled(&invented, false, true).await,
+                f.manager.set_enabled(&invented, false, true, None).await,
                 Err(StoreError::UnknownAccount(_))
             ));
             assert!(matches!(
-                f.manager.clear(&invented, true).await,
+                f.manager.clear(&invented, true, None).await,
                 Err(StoreError::UnknownAccount(_))
             ));
         }
@@ -4196,9 +4295,12 @@ mod tests {
             account("archivos", &["files"]),
         ]))
         .await;
-        f.manager.set_enabled("cuenta", false, true).await.unwrap();
         f.manager
-            .set_enabled("archivos", false, true)
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
+        f.manager
+            .set_enabled("archivos", false, true, None)
             .await
             .unwrap();
         assert_eq!(f.settings().accounts.len(), 2);
@@ -4209,11 +4311,11 @@ mod tests {
         let f = Fixture::new("invalido");
         for bad in ["", "a/b", "../x", ".."] {
             assert!(matches!(
-                f.manager.set_enabled(bad, false, true).await,
+                f.manager.set_enabled(bad, false, true, None).await,
                 Err(StoreError::InvalidAccountId(_))
             ));
             assert!(matches!(
-                f.manager.clear(bad, true).await,
+                f.manager.clear(bad, true, None).await,
                 Err(StoreError::InvalidAccountId(_))
             ));
             assert!(matches!(
@@ -4663,12 +4765,18 @@ mod tests {
             .await
             .unwrap();
 
-        f.manager.set_enabled("cuenta", false, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
         assert!(f.settings().is_active("cuenta", CONTACTS_AREA));
         assert!(f.manager.area_targets(CONTACTS_AREA).await.is_empty());
         assert!(!f.manager.prepare_for_sync(CONTACTS_AREA, "cuenta").await);
 
-        f.manager.set_enabled("cuenta", true, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", true, true, None)
+            .await
+            .unwrap();
         assert_eq!(f.manager.area_targets(CONTACTS_AREA).await, vec!["cuenta"]);
     }
 
@@ -4895,7 +5003,10 @@ mod tests {
         let f = Fixture::new("leer-apagada");
         f.list(listing(&["cuenta"])).await;
         let pool = f.manager.reader_pool("cuenta").unwrap();
-        f.manager.set_enabled("cuenta", false, true).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
         assert!(pool.is_closed());
         assert_eq!(
             f.manager.read("cuenta", |_| Ok(())).await,
@@ -4966,7 +5077,7 @@ mod tests {
         let f = listed_with("carrera-clear", &["email"]).await;
         let key = f.key("cuenta").unwrap();
 
-        let result = f.manager.clear("cuenta", false).await;
+        let result = f.manager.clear("cuenta", false, None).await;
 
         assert!(matches!(result, Err(StoreError::PermissionRequired)));
         assert!(
@@ -4981,7 +5092,7 @@ mod tests {
     async fn apagar_una_cuenta_con_correo_sin_permiso_se_rechaza_y_no_guarda_nada() {
         let f = listed_with("carrera-apagar", &["email"]).await;
 
-        let result = f.manager.set_enabled("cuenta", false, false).await;
+        let result = f.manager.set_enabled("cuenta", false, false, None).await;
 
         assert!(matches!(result, Err(StoreError::PermissionRequired)));
         assert!(
@@ -5000,8 +5111,11 @@ mod tests {
     async fn vaciar_y_apagar_una_cuenta_sin_correo_procede_sin_permiso() {
         let f = listed_with("sin-correo", &["contacts", "calendar"]).await;
 
-        f.manager.clear("cuenta", false).await.unwrap();
-        f.manager.set_enabled("cuenta", false, false).await.unwrap();
+        f.manager.clear("cuenta", false, None).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", false, false, None)
+            .await
+            .unwrap();
 
         assert!(!f.settings().is_enabled("cuenta"));
         assert!(!f.paths("cuenta").dir.exists());
@@ -5012,8 +5126,11 @@ mod tests {
     async fn vaciar_y_apagar_una_cuenta_con_correo_procede_con_el_permiso() {
         let f = listed_with("con-permiso", &["email"]).await;
 
-        f.manager.clear("cuenta", true).await.unwrap();
-        f.manager.set_enabled("cuenta", false, true).await.unwrap();
+        f.manager.clear("cuenta", true, None).await.unwrap();
+        f.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
 
         assert!(!f.settings().is_enabled("cuenta"));
         assert!(!f.paths("cuenta").dir.exists());
@@ -5048,7 +5165,7 @@ mod tests {
     async fn vaciar_una_cuenta_sin_correo_con_anclas_retenidas_sin_permiso_se_rechaza() {
         let f = sin_correo_con_ancla("ancla-clear").await;
 
-        let result = f.manager.clear("cuenta", false).await;
+        let result = f.manager.clear("cuenta", false, None).await;
 
         assert!(matches!(result, Err(StoreError::PermissionRequired)));
         assert!(f.paths("cuenta").dir.exists(), "la base no se tocó");
@@ -5064,7 +5181,7 @@ mod tests {
     async fn apagar_una_cuenta_sin_correo_con_anclas_retenidas_sin_permiso_se_rechaza() {
         let f = sin_correo_con_ancla("ancla-apagar").await;
 
-        let result = f.manager.set_enabled("cuenta", false, false).await;
+        let result = f.manager.set_enabled("cuenta", false, false, None).await;
 
         assert!(matches!(result, Err(StoreError::PermissionRequired)));
         assert!(
@@ -5092,14 +5209,14 @@ mod tests {
         .await;
         assert_eq!(f.state("cuenta").await, StoreState::Locked);
 
-        f.manager.clear("cuenta", false).await.unwrap();
+        f.manager.clear("cuenta", false, None).await.unwrap();
     }
 
     #[tokio::test]
     async fn vaciar_y_apagar_una_cuenta_sin_correo_con_anclas_procede_con_el_permiso() {
         let f = sin_correo_con_ancla("ancla-permiso").await;
 
-        f.manager.clear("cuenta", true).await.unwrap();
+        f.manager.clear("cuenta", true, None).await.unwrap();
         assert!(
             f.manager
                 .smime_trust_anchors("cuenta")
@@ -5110,7 +5227,10 @@ mod tests {
         );
 
         let g = sin_correo_con_ancla("ancla-permiso-apagar").await;
-        g.manager.set_enabled("cuenta", false, true).await.unwrap();
+        g.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
         assert!(!g.settings().is_enabled("cuenta"));
     }
 
@@ -5131,7 +5251,7 @@ mod tests {
         drop(connection);
         assert_eq!(f.state("cuenta").await, StoreState::Open);
 
-        let result = f.manager.clear("cuenta", false).await;
+        let result = f.manager.clear("cuenta", false, None).await;
 
         assert!(matches!(result, Err(StoreError::PermissionRequired)));
         assert!(f.paths("cuenta").dir.exists(), "la base no se tocó");
@@ -5153,7 +5273,7 @@ mod tests {
         drop(connection);
         assert_eq!(f.state("cuenta").await, StoreState::Open);
 
-        let result = f.manager.set_enabled("cuenta", false, false).await;
+        let result = f.manager.set_enabled("cuenta", false, false, None).await;
 
         assert!(matches!(result, Err(StoreError::PermissionRequired)));
         assert!(
@@ -5175,7 +5295,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        f.manager.clear("cuenta", false).await.unwrap();
+        f.manager.clear("cuenta", false, None).await.unwrap();
 
         assert_eq!(f.state("cuenta").await, StoreState::Open, "se rehízo vacía");
     }
