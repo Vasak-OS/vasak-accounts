@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
 use super::lifecycle::EMAIL_AREA;
-use super::{bump_generation, classify, Store, StoreError};
+use super::{bump_generation, classify, read_generation, Store, StoreError, SMIME_ANCHOR_AREA};
 
 /// Lo que se muestra de una ancla, sin tocar nada sensible (todo es público):
 /// la huella SHA-256 del DER en hexadecimal, el `Subject` legible (RFC 4514, o
@@ -67,6 +67,19 @@ impl Store {
             .map(|exists| exists != 0)
     }
 
+    /// La **generación del conjunto de anclas S/MIME**: un contador dedicado que
+    /// sube con cada `remove` que borra un ancla (ver [`SMIME_ANCHOR_AREA`]). El
+    /// `add` **no** la mueve: agregar es monótono y no puede volver rancio un
+    /// veredicto (ver [`Self::add_smime_trust_anchor`]). El lote de sync la lee
+    /// **junto** al snapshot de anclas (atómicamente, en el mismo préstamo del
+    /// almacén) y la re-chequea bajo el lock al escribir: si cambió, un ancla se
+    /// quitó mientras bajaban los cuerpos y el lote re-degrada los veredictos que
+    /// verificó contra el conjunto ya obsoleto (ver `Store::store_opened`). Nace
+    /// en `0`.
+    pub fn smime_anchor_generation(&self) -> Result<u64, StoreError> {
+        read_generation(&self.connection, SMIME_ANCHOR_AREA)
+    }
+
     /// Agrega un certificado ancla a partir de su DER. Lo parsea para derivar el
     /// `Subject`, el `SubjectPublicKeyInfo` y la huella SHA-256; si no parsea,
     /// [`StoreError::InvalidArgument`]. Devuelve `true` si se insertó y `false`
@@ -89,15 +102,23 @@ impl Store {
         let fingerprint = hex_lower(&Sha256::digest(cert_der));
         let added_at = now_epoch_seconds();
 
-        // Agregar un ancla **no** invalida los veredictos guardados: la confianza es
-        // monótona en el conjunto de anclas (A–D de #100 no dependen de las *otras*
-        // anclas), así que un `smime_status = 1` ya guardado sigue siendo cierto —el
-        // ancla que lo cerró sigue estando—. Y como el crudo firmado no se persiste,
-        // tampoco se puede subir `0 → 1` acá un mensaje que *ahora* cerraría contra la
-        // ancla nueva: eso queda para un re-fetch del cuerpo. Degradar al agregar sólo
-        // produciría falsos negativos permanentes (el sync de rutina no recomputa
-        // cuerpos ya guardados). Por eso agregar sólo inserta; invalidar es cosa de
-        // quitar (ver [`Self::remove_smime_trust_anchor`]).
+        // Agregar un ancla **no** invalida los veredictos guardados ni sube la
+        // generación dedicada de anclas: la confianza es **monótona** en el conjunto
+        // (A–D de #100 no dependen de las *otras* anclas), así que un `smime_status = 1`
+        // ya guardado sigue siendo cierto —el ancla que lo cerró sigue estando— y un
+        // lote de sync en vuelo que tomó su snapshot *antes* de este agregado sólo pudo
+        // ser **más** conservador (verificó contra un subconjunto): cualquier `1` que
+        // escriba cierra también contra el conjunto mayor. Agregar nunca produce un
+        // «válido» rancio, así que no hay ventana TOCTOU que cerrar de este lado.
+        //
+        // Por eso la generación sube **sólo al quitar** (ver
+        // [`Self::remove_smime_trust_anchor`]): subirla también al agregar haría que un
+        // `add` que corre a la par de un lote degrade —vía el re-chequeo de
+        // `store_opened`— todos los `smime_status = 1` de la cuenta, un falso negativo
+        // **permanente** (el sync de rutina no recomputa cuerpos ya guardados) y sin
+        // ninguna ganancia de seguridad. Es la misma decisión remove-only de #204 (#197).
+        // Como el crudo firmado no se persiste, tampoco se puede subir `0 → 1` acá un
+        // mensaje que *ahora* cerraría contra la ancla nueva: eso queda para un re-fetch.
         let changed = self
             .connection
             .execute(
@@ -125,7 +146,9 @@ impl Store {
     /// qué ancla dependía cada veredicto: sólo produce falsos negativos, nunca un
     /// «válido» rancio (decisión #2). Si degradó alguna fila, sube la generación
     /// del área de correo y lo anota para que salga un `Changed` y la ventana
-    /// refresque.
+    /// refresque. Además, siempre que se borró una fila, sube la **generación
+    /// dedicada del conjunto de anclas** ([`SMIME_ANCHOR_AREA`]), que cierra la
+    /// ventana TOCTOU con un lote de sync en vuelo (ver `Store::store_opened`).
     pub fn remove_smime_trust_anchor(&mut self, fingerprint: &str) -> Result<bool, StoreError> {
         let transaction = self.connection.transaction().map_err(classify)?;
         let changed = transaction
@@ -135,6 +158,12 @@ impl Store {
             )
             .map_err(classify)?;
         let generation = if changed > 0 {
+            // El conjunto de anclas cambió: sube su generación dedicada **siempre**
+            // que se borró una fila, aunque esta vez no haya veredictos «válido» que
+            // degradar. Así un lote de sync en vuelo que verificó contra el snapshot
+            // anterior la verá cambiada al escribir y re-degradará (cierra la ventana
+            // TOCTOU; ver `Store::store_opened`). No es `EMAIL_AREA` ni se anuncia.
+            bump_generation(&transaction, SMIME_ANCHOR_AREA)?;
             let invalidated = transaction
                 .execute(
                     "UPDATE message_bodies SET smime_status = 0 WHERE smime_status = 1",
@@ -513,6 +542,159 @@ mod tests {
 
         assert_eq!(raw_status(&store, id), Some(1));
         assert!(store.get_message(id).unwrap().unwrap().smime.unwrap().valid);
+        assert!(store.take_changes().is_empty());
+    }
+
+    // ---- Ventana TOCTOU entre el snapshot de anclas y la escritura (vasak-accounts#205) ----
+
+    /// La fila de cuerpo que un lote de sync escribiría: veredicto dado, sin más.
+    fn batch_body(message_id: i64, smime_status: Option<i64>) -> MessageBodyRow {
+        MessageBodyRow {
+            message_id,
+            text_body: Some("cuerpo".into()),
+            html_body: None,
+            truncated: false,
+            smime_status,
+            smime_signer: Some("ana@x.com".into()),
+            smime_not_after: None,
+            smime_encrypted: None,
+            pgp_status: None,
+            pgp_signer: None,
+            pgp_encrypted: None,
+            auth_spf: None,
+            auth_dkim: None,
+            auth_dmarc: None,
+            auth_authserv_id: None,
+        }
+    }
+
+    #[test]
+    fn un_lote_con_snapshot_rancio_no_deja_un_valido_si_se_quito_un_ancla_en_la_ventana() {
+        let temp = TempDir::new("anclas-toctou-rancio");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, None, None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        // El lote toma su snapshot: anclas + generación.
+        let snapshot_generation = store.smime_anchor_generation().unwrap();
+        // El lote verificó contra ese snapshot y calculó «válido».
+        let opened = vec![(batch_body(id, Some(1)), Vec::new())];
+        // Durante la descarga sin lock, alguien quita el ancla.
+        assert!(store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap());
+        assert!(store.smime_anchor_generation().unwrap() > snapshot_generation);
+
+        store
+            .store_opened(opened, Some(snapshot_generation))
+            .unwrap();
+
+        assert_eq!(
+            raw_status(&store, id),
+            Some(0),
+            "el veredicto «válido» contra un ancla ya quitada no puede sobrevivir"
+        );
+    }
+
+    #[test]
+    fn un_ancla_agregada_en_la_ventana_no_degrada_el_veredicto_del_lote() {
+        let temp = TempDir::new("anclas-toctou-agregar");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, None, None);
+        let snapshot_generation = store.smime_anchor_generation().unwrap();
+        let opened = vec![(batch_body(id, Some(1)), Vec::new())];
+        assert!(store.add_smime_trust_anchor(CA).unwrap());
+
+        store
+            .store_opened(opened, Some(snapshot_generation))
+            .unwrap();
+
+        // Agregar es monótono: nunca vuelve rancio un «válido». No se degrada de más.
+        assert_eq!(raw_status(&store, id), Some(1));
+    }
+
+    #[test]
+    fn un_snapshot_ausente_no_revalida_ni_degrada_los_veredictos_cacheados() {
+        let temp = TempDir::new("anclas-toctou-sin-snapshot");
+        let mut store = open_store(&temp);
+        let cached = seed_body(&mut store, 1, Some(1), None);
+        let id = seed_body(&mut store, 2, None, None);
+        // La generación dedicada queda en un valor distinto de 0.
+        store.add_smime_trust_anchor(CA).unwrap();
+        store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap();
+        // Re-sembrar un válido cacheado: el remove anterior degradó el primero.
+        store
+            .upsert_message_body(batch_body(cached, Some(1)))
+            .unwrap();
+        assert_ne!(store.smime_anchor_generation().unwrap(), 0);
+        let opened = vec![(batch_body(id, Some(0)), Vec::new())];
+
+        // Falló la lectura del snapshot: no hay evidencia de que cambiaran las anclas.
+        store.store_opened(opened, None).unwrap();
+
+        assert_eq!(raw_status(&store, cached), Some(1));
+    }
+
+    #[test]
+    fn un_lote_sin_cambios_de_anclas_en_la_ventana_conserva_su_veredicto_valido() {
+        let temp = TempDir::new("anclas-toctou-control");
+        let mut store = open_store(&temp);
+        let id = seed_body(&mut store, 1, None, None);
+        store.add_smime_trust_anchor(CA).unwrap();
+        let snapshot_generation = store.smime_anchor_generation().unwrap();
+        let opened = vec![(batch_body(id, Some(1)), Vec::new())];
+
+        store
+            .store_opened(opened, Some(snapshot_generation))
+            .unwrap();
+
+        assert_eq!(raw_status(&store, id), Some(1));
+    }
+
+    #[test]
+    fn la_generacion_de_anclas_nace_en_cero() {
+        let temp = TempDir::new("anclas-gen-cero");
+        let store = open_store(&temp);
+        assert_eq!(store.smime_anchor_generation().unwrap(), 0);
+    }
+
+    #[test]
+    fn agregar_un_ancla_no_mueve_la_generacion_dedicada() {
+        let temp = TempDir::new("anclas-gen-agregar");
+        let mut store = open_store(&temp);
+        let g0 = store.smime_anchor_generation().unwrap();
+
+        assert!(store.add_smime_trust_anchor(CA).unwrap());
+        assert_eq!(store.smime_anchor_generation().unwrap(), g0);
+
+        assert!(store.add_smime_trust_anchor(CA_EC).unwrap());
+        assert_eq!(store.smime_anchor_generation().unwrap(), g0);
+    }
+
+    #[test]
+    fn quitar_un_ancla_sube_la_generacion_y_una_huella_inexistente_no() {
+        let temp = TempDir::new("anclas-gen-quitar");
+        let mut store = open_store(&temp);
+        store.add_smime_trust_anchor(CA).unwrap();
+        let g1 = store.smime_anchor_generation().unwrap();
+
+        assert!(!store.remove_smime_trust_anchor("no-es-una-huella").unwrap());
+        assert_eq!(store.smime_anchor_generation().unwrap(), g1);
+
+        assert!(store.remove_smime_trust_anchor(&fingerprint(CA)).unwrap());
+        assert!(store.smime_anchor_generation().unwrap() > g1);
+    }
+
+    #[test]
+    fn la_generacion_de_anclas_es_independiente_de_la_del_area_de_correo() {
+        let temp = TempDir::new("anclas-gen-independiente");
+        let mut store = open_store(&temp);
+        let email_before = super::super::read_generation(&store.connection, EMAIL_AREA).unwrap();
+
+        store.add_smime_trust_anchor(CA).unwrap();
+
+        // Agregar no anuncia nada del área de correo: sólo sube el contador dedicado.
+        assert_eq!(
+            super::super::read_generation(&store.connection, EMAIL_AREA).unwrap(),
+            email_before
+        );
         assert!(store.take_changes().is_empty());
     }
 

@@ -1180,12 +1180,26 @@ where
     // verificación puede marcar «válido» cuando la cadena del firmante cierra. Vacío
     // por omisión (fail-safe) → nunca «válido». Un fallo de lectura deja la lista
     // vacía (honesto), no frena la bajada del correo.
-    let smime_anchors = crate::smime_sign::TrustAnchor::from_ders(
-        &manager
-            .smime_trust_anchors(account_id)
-            .await
-            .unwrap_or_default(),
-    );
+    //
+    // La generación del conjunto de anclas se lee **junto** a las anclas (atómico):
+    // los cuerpos bajan por red sin el lock, así que entre este snapshot y la
+    // escritura final un `remove` de ancla puede colarse (ventana TOCTOU).
+    // `store_opened` la re-chequea bajo el lock y re-degrada si subió, para no dejar
+    // un «válido» calculado contra anclas ya obsoletas (vasak-accounts#205).
+    //
+    // Si la lectura falla (p. ej. el llavero se cerró un instante), las anclas
+    // quedan vacías —el lote nunca marcará «válido», honesto— y la generación va
+    // como `None`: snapshot ausente, no un `0` que `store_opened` confundiría con
+    // «la generación bajó» y usaría para degradar toda la cuenta sin que ningún
+    // ancla haya cambiado (ver `Store::store_opened`).
+    let (smime_anchors, anchor_generation) =
+        match manager.smime_anchors_with_generation(account_id).await {
+            Ok((anchor_ders, generation)) => (
+                crate::smime_sign::TrustAnchor::from_ders(&anchor_ders),
+                Some(generation),
+            ),
+            Err(_) => (crate::smime_sign::TrustAnchor::from_ders(&[]), None),
+        };
     let mut opened = Vec::with_capacity(pending.len());
     for (message_id, uid) in pending {
         let Ok(uid) = u32::try_from(uid) else {
@@ -1216,7 +1230,9 @@ where
             // traído se guarda igual.
             Err(e) => {
                 let _ = manager
-                    .with_store(account_id, move |s| s.store_opened(opened))
+                    .with_store(account_id, move |s| {
+                        s.store_opened(opened, anchor_generation)
+                    })
                     .await;
                 return Err(RoundError::Imap(e));
             }
@@ -1224,7 +1240,9 @@ where
     }
     report.bodies += opened.len();
     manager
-        .with_store(account_id, move |s| s.store_opened(opened))
+        .with_store(account_id, move |s| {
+            s.store_opened(opened, anchor_generation)
+        })
         .await?;
     Ok(())
 }

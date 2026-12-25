@@ -1339,6 +1339,11 @@ impl<K: KeySource> StoreManager<K> {
     ///
     /// Sólo para una cuenta del último `ListAccounts` bueno (ver
     /// [`Self::require_listed`]).
+    ///
+    /// El lote de sync lee las anclas por [`Self::smime_anchors_with_generation`]
+    /// (anclas + generación, atómico); este accesor de sólo-anclas queda para las
+    /// pruebas y para quien necesite las anclas sin la generación.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn smime_trust_anchors(&self, account_id: &str) -> Result<Vec<Vec<u8>>, StoreError> {
         paths::validate_account_id(account_id)?;
         {
@@ -1347,6 +1352,31 @@ impl<K: KeySource> StoreManager<K> {
         }
         self.with_store(account_id, |store| {
             store.smime_trust_anchors().map_err(classify)
+        })
+        .await
+    }
+
+    /// Las anclas S/MIME de una cuenta **junto con** la generación del conjunto
+    /// de anclas, leídas **atómicamente** (un solo préstamo del almacén) para que
+    /// el lote de sync pueda cerrar la ventana TOCTOU entre quitar/agregar un
+    /// ancla y una bajada de cuerpos en vuelo: `prefetch_bodies` verifica contra
+    /// estas anclas y, al escribir bajo el lock, compara esta generación con la de
+    /// ese momento y re-degrada si cambió (ver `Store::store_opened`). Leerlas en
+    /// dos préstamos distintos abriría otra ventana —anclas viejas con generación
+    /// nueva—, así que van juntas. **Vacío / `0` por defecto.**
+    pub async fn smime_anchors_with_generation(
+        &self,
+        account_id: &str,
+    ) -> Result<(Vec<Vec<u8>>, u64), StoreError> {
+        paths::validate_account_id(account_id)?;
+        {
+            let inner = self.inner.lock().await;
+            Self::require_listed(&inner, account_id)?;
+        }
+        self.with_store(account_id, |store| {
+            let anchors = store.smime_trust_anchors().map_err(classify)?;
+            let generation = store.smime_anchor_generation()?;
+            Ok((anchors, generation))
         })
         .await
     }
