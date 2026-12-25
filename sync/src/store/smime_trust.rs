@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
 use super::lifecycle::EMAIL_AREA;
-use super::{bump_generation, classify, Store, StoreError};
+use super::{bump_generation, classify, read_generation, Store, StoreError, SMIME_ANCHOR_AREA};
 
 /// Lo que se muestra de una ancla, sin tocar nada sensible (todo es público):
 /// la huella SHA-256 del DER en hexadecimal, el `Subject` legible (RFC 4514, o
@@ -67,6 +67,17 @@ impl Store {
             .map(|exists| exists != 0)
     }
 
+    /// La **generación del conjunto de anclas S/MIME**: un contador dedicado que
+    /// sube con cada `add`/`remove` que cambia el conjunto (ver
+    /// [`SMIME_ANCHOR_AREA`]). El lote de sync la lee **junto** al snapshot de
+    /// anclas (atómicamente, en el mismo préstamo del almacén) y la re-chequea
+    /// bajo el lock al escribir: si cambió, el lote re-degrada los veredictos que
+    /// verificó contra un conjunto ya obsoleto (ver `Store::store_opened`). Nace
+    /// en `0`.
+    pub fn smime_anchor_generation(&self) -> Result<u64, StoreError> {
+        read_generation(&self.connection, SMIME_ANCHOR_AREA)
+    }
+
     /// Agrega un certificado ancla a partir de su DER. Lo parsea para derivar el
     /// `Subject`, el `SubjectPublicKeyInfo` y la huella SHA-256; si no parsea,
     /// [`StoreError::InvalidArgument`]. Devuelve `true` si se insertó y `false`
@@ -98,8 +109,15 @@ impl Store {
         // produciría falsos negativos permanentes (el sync de rutina no recomputa
         // cuerpos ya guardados). Por eso agregar sólo inserta; invalidar es cosa de
         // quitar (ver [`Self::remove_smime_trust_anchor`]).
-        let changed = self
-            .connection
+        //
+        // Pero el **conjunto** sí cambió, así que sube la generación dedicada de
+        // anclas: un lote de sync en vuelo que tomó su snapshot *antes* de este
+        // agregado la verá cambiada al escribir y re-degradará (ver
+        // `Store::store_opened`). No es `EMAIL_AREA` y no se anuncia: es sólo el
+        // guardián de la ventana TOCTOU. En una transacción con el INSERT para que
+        // el conjunto y su generación no se separen nunca.
+        let transaction = self.connection.transaction().map_err(classify)?;
+        let changed = transaction
             .execute(
                 "INSERT INTO smime_trust_anchors
                      (subject_dn, spki, certificate, fingerprint, added_at)
@@ -108,6 +126,10 @@ impl Store {
                 rusqlite::params![subject_dn, spki, cert_der, fingerprint, added_at],
             )
             .map_err(classify)?;
+        if changed > 0 {
+            bump_generation(&transaction, SMIME_ANCHOR_AREA)?;
+        }
+        transaction.commit().map_err(classify)?;
         Ok(changed > 0)
     }
 
@@ -125,7 +147,9 @@ impl Store {
     /// qué ancla dependía cada veredicto: sólo produce falsos negativos, nunca un
     /// «válido» rancio (decisión #2). Si degradó alguna fila, sube la generación
     /// del área de correo y lo anota para que salga un `Changed` y la ventana
-    /// refresque.
+    /// refresque. Además, siempre que se borró una fila, sube la **generación
+    /// dedicada del conjunto de anclas** ([`SMIME_ANCHOR_AREA`]), que cierra la
+    /// ventana TOCTOU con un lote de sync en vuelo (ver `Store::store_opened`).
     pub fn remove_smime_trust_anchor(&mut self, fingerprint: &str) -> Result<bool, StoreError> {
         let transaction = self.connection.transaction().map_err(classify)?;
         let changed = transaction
@@ -135,6 +159,12 @@ impl Store {
             )
             .map_err(classify)?;
         let generation = if changed > 0 {
+            // El conjunto de anclas cambió: sube su generación dedicada **siempre**
+            // que se borró una fila, aunque esta vez no haya veredictos «válido» que
+            // degradar. Así un lote de sync en vuelo que verificó contra el snapshot
+            // anterior la verá cambiada al escribir y re-degradará (cierra la ventana
+            // TOCTOU; ver `Store::store_opened`). No es `EMAIL_AREA` ni se anuncia.
+            bump_generation(&transaction, SMIME_ANCHOR_AREA)?;
             let invalidated = transaction
                 .execute(
                     "UPDATE message_bodies SET smime_status = 0 WHERE smime_status = 1",

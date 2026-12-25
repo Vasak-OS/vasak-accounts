@@ -303,6 +303,14 @@ fn generation_key(area: &str) -> String {
     format!("generation.{area}")
 }
 
+/// El área de la **generación del conjunto de anclas S/MIME**: un contador
+/// dedicado (no el de [`EMAIL_AREA`](lifecycle::EMAIL_AREA)) que sube con cada
+/// `add`/`remove` que cambia el conjunto de anclas. No es un área de sync ni se
+/// anuncia por D-Bus: sólo cierra la ventana TOCTOU del lote de correo, que lee
+/// esta generación junto al snapshot de anclas y la re-chequea bajo el lock al
+/// escribir (ver `Store::store_opened` y `smime_trust`).
+pub(crate) const SMIME_ANCHOR_AREA: &str = "smime_anchors";
+
 /// La generación de un área: cuántas veces cambió lo que se guarda de ella, en
 /// un número que sólo crece.
 ///
