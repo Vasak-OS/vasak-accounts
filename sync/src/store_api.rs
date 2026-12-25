@@ -5303,6 +5303,201 @@ mod tests {
         assert!(api.keys.state().keys.is_empty());
     }
 
+    /// Espera, sin dormir a ciegas, a que el servicio de permisos falso haya
+    /// recibido al menos `calls` preguntas: la persona ya tiene el diálogo abierto.
+    async fn wait_for_prompts(api: &Api, calls: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.access.permissions.calls() < calls {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("la pregunta de permiso no llegó");
+    }
+
+    /// **Doble `ClearStore` (`vasak-accounts#198`).** Dos `ClearStore` del mismo
+    /// llamante comparten el mismo diálogo de `store.email`; mientras la persona lo
+    /// mira vence el piso de 10 s y entra el segundo. Con un solo «sí» los dos
+    /// salían del diálogo a la vez y los dos vaciaban: el segundo se llevaba la base
+    /// de reemplazo que el primero había recreado. Tiene que vaciar **uno solo**; el
+    /// otro contesta error (el ciclo de vida de la cuenta ya cambió) y no encola
+    /// una segunda vuelta.
+    #[tokio::test]
+    async fn dos_vaciados_que_esperan_el_mismo_permiso_vacian_una_sola_vez() {
+        let mut api = Api::new(
+            "api-doble-vaciar",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        api.access.permissions.0.lock().unwrap().gate = Some(Arc::clone(&gate));
+
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { call_unit(&client, "ClearStore", &("cuenta",)).await }
+        });
+        wait_for_prompts(&api, 1).await;
+        // La persona sigue mirando el diálogo y vence el piso de la cuenta.
+        api.access
+            .clock
+            .advance(access::ACCOUNT_FLOOR + Duration::from_secs(1));
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move { call_unit(&client, "ClearStore", &("cuenta",)).await }
+        });
+        // El segundo se suma al mismo diálogo en vuelo: sigue siendo una pregunta.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(api.access.permissions.calls(), 1, "una sola pregunta");
+        gate.add_permits(100);
+
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        let oks = [&first, &second].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(
+            oks, 1,
+            "tenía que vaciar uno solo: primero {first:?}, segundo {second:?}"
+        );
+        let failed = if first.is_err() { &first } else { &second };
+        assert_eq!(
+            error_name(failed),
+            "org.freedesktop.DBus.Error.Failed",
+            "el vaciado tardío es un error, no un `AccessDenied`"
+        );
+        // Una sola vuelta encolada: la del vaciado que sí ocurrió.
+        let mut rounds = 0;
+        while api.pending.try_recv().is_ok() {
+            rounds += 1;
+        }
+        assert!(rounds <= 1, "se encolaron {rounds} vueltas");
+    }
+
+    /// **Apagado tardío (`vasak-accounts#198`).** Un `SetStoreEnabled(false)` queda
+    /// esperando el permiso; mientras, otro llamante enciende la cuenta (recrea la
+    /// base). Cuando la persona dice «sí», el apagado ya no es lo que se pidió sobre
+    /// esa base: tiene que fallar sin tocar nada, no vaciar la base recién creada ni
+    /// guardar `enabled=false`.
+    #[tokio::test]
+    async fn un_apagado_que_espera_el_permiso_no_borra_la_base_que_un_encendido_recreo() {
+        let mut api = Api::new(
+            "api-apagado-tardio",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (late, _s1) = api.client(":1.7").await;
+        let (other, _s2) = api.client(":1.8").await;
+        assert!(api.settings().is_enabled("cuenta"));
+        assert_ne!(status(&other).await["accounts"][0]["state"], "disabled");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        api.access.permissions.0.lock().unwrap().gate = Some(Arc::clone(&gate));
+
+        let disable = tokio::spawn({
+            let late = late.clone();
+            async move { call_unit(&late, "SetStoreEnabled", &("cuenta", false)).await }
+        });
+        wait_for_prompts(&api, 1).await;
+        // Encender no pregunta nada, así que pasa por delante del apagado.
+        call_unit(&other, "SetStoreEnabled", &("cuenta", true))
+            .await
+            .unwrap();
+        gate.add_permits(100);
+
+        let result = disable.await.unwrap();
+        assert_eq!(
+            error_name(&result),
+            "org.freedesktop.DBus.Error.Failed",
+            "el apagado tardío tenía que fallar: {result:?}"
+        );
+        assert!(
+            api.settings().is_enabled("cuenta"),
+            "no se tenía que guardar enabled=false"
+        );
+        assert_ne!(status(&other).await["accounts"][0]["state"], "disabled");
+        assert!(
+            !api.keys.state().keys.is_empty(),
+            "la clave de la base recreada no se podía borrar"
+        );
+    }
+
+    /// Una cuenta que perdió el área de correo pero conserva en su base abierta un
+    /// ancla S/MIME inerte (`vasak-accounts#198`).
+    async fn api_sin_correo_con_ancla(label: &str, answer: Answer) -> Api {
+        let api = api_with_anchor(label, vec![account("cuenta", false)], answer).await;
+        api.manager
+            .accounts_listed(
+                listing_from(&Ok(vec![contacts_only("cuenta")])),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await;
+        assert_eq!(
+            api.manager.smime_trust_anchors("cuenta").await.unwrap(),
+            vec![SMIME_CA.to_vec()],
+            "la base abierta tenía que conservar el ancla inerte"
+        );
+        api
+    }
+
+    /// `authorize_store_reset` no pide permiso (no hay área de correo), pero el
+    /// almacén exige `store.email` para borrar el ancla: el handler tiene que
+    /// pedirlo y reintentar, no contestar `AccessDenied` sin preguntar nada.
+    #[tokio::test]
+    async fn vaciar_una_cuenta_sin_correo_con_ancla_inerte_pide_store_email_y_procede() {
+        let mut api = api_sin_correo_con_ancla("api-ancla-vaciar", Answer::Allow).await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(&client, "ClearStore", &("cuenta",)).await;
+
+        assert!(result.is_ok(), "tenía que proceder: {result:?}");
+        assert_eq!(api.access.permissions.calls(), 1, "un solo diálogo");
+        assert_eq!(
+            api.access.permissions.0.lock().unwrap().asked[0].2,
+            EMAIL_RESOURCE
+        );
+        assert!(
+            api.manager
+                .smime_trust_anchors("cuenta")
+                .await
+                .unwrap()
+                .is_empty(),
+            "la base se rehízo vacía y el ancla se fue"
+        );
+    }
+
+    #[tokio::test]
+    async fn apagar_una_cuenta_sin_correo_con_ancla_inerte_pide_store_email_y_procede() {
+        let mut api = api_sin_correo_con_ancla("api-ancla-apagar", Answer::Allow).await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(&client, "SetStoreEnabled", &("cuenta", false)).await;
+
+        assert!(result.is_ok(), "tenía que proceder: {result:?}");
+        assert_eq!(api.access.permissions.calls(), 1, "un solo diálogo");
+        assert_eq!(
+            api.access.permissions.0.lock().unwrap().asked[0].2,
+            EMAIL_RESOURCE
+        );
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert!(!api.settings().is_enabled("cuenta"));
+    }
+
+    /// El mismo caso con el permiso negado: pregunta una vez, `AccessDenied`, y el
+    /// ancla sobrevive.
+    #[tokio::test]
+    async fn sin_store_email_una_cuenta_sin_correo_con_ancla_inerte_no_se_vacia() {
+        let mut api = api_sin_correo_con_ancla("api-ancla-negado", Answer::Deny).await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(&client, "ClearStore", &("cuenta",)).await;
+
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(api.access.permissions.calls(), 1);
+        assert_eq!(
+            api.manager.smime_trust_anchors("cuenta").await.unwrap(),
+            vec![SMIME_CA.to_vec()]
+        );
+    }
+
     /// Encender **no** pide `store.email`: crea una base vacía nueva, sin anclas
     /// que perder. Guarda de no-regresión: con el permiso negado, encender anda.
     #[tokio::test]
