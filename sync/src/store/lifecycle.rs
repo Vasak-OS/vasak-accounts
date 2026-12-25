@@ -646,8 +646,9 @@ struct Inner {
     area_accounts: BTreeMap<&'static str, BTreeMap<String, String>>,
     entries: BTreeMap<String, Entry>,
     /// El contador de ciclo de vida de cada cuenta: sube en cada transición que
-    /// crea, destruye o **reemplaza** su base (`clear`, `set_enabled`, y el rehecho
-    /// vacío por clave perdida en `bring_account`). Cierra las carreras de
+    /// crea, destruye o **reemplaza** su base (`clear`, `set_enabled`, el rehecho
+    /// vacío por clave perdida en `bring_account`, y el borrado por `prune` de una
+    /// cuenta ida). Cierra las carreras de
     /// `vasak-accounts#198` entre pedir el permiso de un reset y ejecutarlo: el
     /// handler lo captura **antes** de la espera del permiso y el reset lo
     /// revalida bajo esta cerradura; si subió, otra transición pasó en el medio y
@@ -669,8 +670,8 @@ impl Inner {
     }
 
     /// Sube el contador de ciclo de vida de una cuenta: se llama al confirmar un
-    /// `clear`/`set_enabled` y al rehacer la base vacía en `bring_account`, bajo la
-    /// cerradura.
+    /// `clear`/`set_enabled`, al rehacer la base vacía en `bring_account`, y al
+    /// borrar la base de una cuenta ida en `prune`, bajo la cerradura.
     fn bump_reset_epoch(&mut self, account_id: &str) {
         *self.reset_epochs.entry(account_id.to_string()).or_default() += 1;
     }
@@ -1027,12 +1028,18 @@ impl<K: KeySource> StoreManager<K> {
         //   pendiente se reanude, así que ese reset tiene que dar `Stale`.
         // - Borrar la base de una cuenta apagada no sube nada acá: el apagado que
         //   la dejó así ya subió el contador (`set_enabled`).
-        // - Borrar la base de una cuenta que el servicio de cuentas confirmó ida no
-        //   sube nada: un reset pendiente sobre ella muere antes en `require_listed`.
+        // - Borrar la base de una cuenta ida (`prune`) **sí** sube el contador, con
+        //   la lista que devuelve: `require_listed` no alcanza si la cuenta reaparece
+        //   con el mismo identificador antes de que el reset se reanude, porque
+        //   entonces la vuelve a aceptar; subir el contador deja ese reset `Stale`.
         self.run(&mut inner, None).await;
         let unlocked = inner.keyring == KeyringState::Unlocked;
-        if let Some(listings) = &inner.listings {
-            self.prune(unlocked, listings).await;
+        let pruned = match &inner.listings {
+            Some(listings) => self.prune(unlocked, listings).await,
+            None => Vec::new(),
+        };
+        for account_id in &pruned {
+            inner.bump_reset_epoch(account_id);
         }
 
         before != inner.snapshot()
@@ -2295,9 +2302,17 @@ impl<K: KeySource> StoreManager<K> {
     /// si `stores/` o `vasak-accounts-sync/` son un enlace, no se borra nada. Y
     /// sólo carpetas que parecen una base; lo demás que haya ahí no es de este
     /// servicio. Ver [`paths::StoresRoot`].
-    async fn prune(&self, unlocked: bool, listings: &Listings) {
+    ///
+    /// Devuelve los identificadores cuya base se borró, para que el llamante suba
+    /// su contador de ciclo de vida: borrar la base es un **reemplazo** de cara a
+    /// un reset pendiente, y si la cuenta reaparece con el mismo identificador
+    /// antes de que el reset se reanude (`require_listed` la vuelve a aceptar), sin
+    /// subir el contador ese reset borraría la base nueva y sus anclas
+    /// (`vasak-accounts#198`).
+    async fn prune(&self, unlocked: bool, listings: &Listings) -> Vec<String> {
+        let mut pruned = Vec::new();
         let Ok(locations) = &self.locations else {
-            return;
+            return pruned;
         };
 
         let stores = locations.stores.clone();
@@ -2326,6 +2341,7 @@ impl<K: KeySource> StoreManager<K> {
                     let id = account_id.clone();
                     match blocking(move || root.remove(&id)).await {
                         Ok(Ok(())) => {
+                            pruned.push(account_id.clone());
                             tracing::info!(
                                 "se borró la base de «{account_id}», que ya no es una cuenta"
                             )
@@ -2356,6 +2372,8 @@ impl<K: KeySource> StoreManager<K> {
                 }
             }
         }
+
+        pruned
     }
 
     #[cfg(test)]
