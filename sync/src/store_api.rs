@@ -5347,8 +5347,15 @@ mod tests {
             let client = client.clone();
             async move { call_unit(&client, "ClearStore", &("cuenta",)).await }
         });
-        // El segundo se suma al mismo diálogo en vuelo: sigue siendo una pregunta.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Barrera: el segundo ya capturó su epoch y se sumó al mismo diálogo en
+        // vuelo (dos esperando la misma pregunta). Sin dormir a ciegas.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.access.access.waiters_in_flight(":1.7", EMAIL_RESOURCE) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("el segundo vaciado no se sumó al diálogo en vuelo");
         assert_eq!(api.access.permissions.calls(), 1, "una sola pregunta");
         gate.add_permits(100);
 

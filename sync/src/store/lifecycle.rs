@@ -2751,6 +2751,62 @@ mod tests {
         assert_eq!(f.keys.state().stored.len(), 1);
     }
 
+    /// Deja la base de «cuenta» rehecha vacía por la reconciliación: el llavero
+    /// se bloquea (se cierra la base) y se desbloquea con la clave perdida.
+    async fn rebuild_after_lost_key(f: &Fixture) {
+        f.keys.state().locked = true;
+        f.manager.refresh().await;
+        {
+            let mut state = f.keys.state();
+            state.locked = false;
+            state.keys.clear();
+        }
+        f.manager.refresh().await;
+        assert_eq!(f.state("cuenta").await, StoreState::Rebuilt);
+    }
+
+    /// **Rehecho vacío sube el epoch (`vasak-accounts#198`).** Un `ClearStore`
+    /// espera el permiso con el epoch capturado; mientras, la reconciliación
+    /// rehace la base vacía por una clave perdida. El reset que se reanuda no es
+    /// lo que se pidió sobre esa base: tiene que dar `Stale` y no borrarla.
+    #[tokio::test]
+    async fn un_vaciado_con_permiso_pendiente_no_borra_la_base_que_la_reconciliacion_rehizo() {
+        let f = Fixture::new("epoch-rehecho-clear");
+        f.list(listing(&["cuenta"])).await;
+        let captured = f.manager.lifecycle_epoch("cuenta").await;
+
+        rebuild_after_lost_key(&f).await;
+
+        let result = f.manager.clear("cuenta", true, Some(captured)).await;
+        assert!(
+            matches!(result, Err(StoreError::Stale)),
+            "tenía que dar Stale: {result:?}"
+        );
+        assert_eq!(f.state("cuenta").await, StoreState::Rebuilt);
+    }
+
+    /// Lo mismo para apagar: el `SetStoreEnabled(false)` pendiente no apaga ni
+    /// borra la base rehecha, y la cuenta sigue encendida.
+    #[tokio::test]
+    async fn un_apagado_con_permiso_pendiente_no_borra_la_base_que_la_reconciliacion_rehizo() {
+        let f = Fixture::new("epoch-rehecho-apagar");
+        f.list(listing(&["cuenta"])).await;
+        let captured = f.manager.lifecycle_epoch("cuenta").await;
+
+        rebuild_after_lost_key(&f).await;
+
+        let result = f
+            .manager
+            .set_enabled("cuenta", false, true, Some(captured))
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Stale)),
+            "tenía que dar Stale: {result:?}"
+        );
+        assert!(f.settings().is_enabled("cuenta"));
+        assert_eq!(f.state("cuenta").await, StoreState::Rebuilt);
+    }
+
     // ── La colección del llavero ────────────────────────────────────────────
 
     /// Si la identidad de la colección no se pudo leer, la vuelta no crea ni

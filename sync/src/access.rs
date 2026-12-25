@@ -358,6 +358,20 @@ impl Access {
         self
     }
 
+    /// Cuántos llamantes esperan hoy la pregunta en vuelo de `caller` para
+    /// `resource` (el que la lanzó incluido). Sólo para que las pruebas esperen
+    /// una señal en vez de dormir.
+    #[cfg(test)]
+    pub fn waiters_in_flight(&self, caller: &str, resource: &str) -> usize {
+        self.state()
+            .in_flight
+            .get(&(caller.to_string(), resource.to_string()))
+            // Una copia queda en el mapa; el resto son quienes esperan.
+            .map_or(0, |f| {
+                f.answer.strong_count().unwrap_or(1).saturating_sub(1)
+            })
+    }
+
     /// El límite de los comandos de control, con el mismo reloj.
     pub fn limits(&self) -> &CallerLimits {
         &self.limits
