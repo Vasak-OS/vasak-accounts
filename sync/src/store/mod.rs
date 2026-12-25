@@ -95,6 +95,20 @@ pub enum StoreError {
     /// base: el alias `default` cambió, o el llavero es otro. La base no se
     /// rehace.
     CollectionChanged,
+    /// Un reset destructivo (`ClearStore`, `SetStoreEnabled(false)`) llegó sin
+    /// el permiso `store.email` y, bajo la cerradura del almacén, la cuenta
+    /// resultó tener correo: destruiría sus anclas S/MIME. Se rechaza sin tocar
+    /// la base (`vasak-accounts#198`). La exención por «sin correo» se decide
+    /// afuera de la cerradura, así que revalidarla acá cierra la carrera entre
+    /// ese chequeo y el borrado.
+    PermissionRequired,
+    /// Un reset destructivo quedó obsoleto: entre que el handler capturó el
+    /// ciclo de vida de la cuenta —antes de pedir el permiso— y que fue a
+    /// ejecutar, otra transición (otro `clear`, un encendido o apagado) recreó o
+    /// borró la base. Ejecutar ahora borraría una base distinta de la que se
+    /// pidió. Se rechaza sin tocar nada; quien llama vuelve a consultar el estado
+    /// y reintenta (`vasak-accounts#198`).
+    Stale,
 }
 
 impl std::fmt::Display for StoreError {
@@ -118,9 +132,17 @@ impl std::fmt::Display for StoreError {
             StoreError::Settings(d) => write!(f, "stores.json: {d}"),
             StoreError::UnknownAccount(id) => write!(f, "la cuenta «{id}» no tiene almacén"),
             StoreError::CollectionChanged => f.write_str(COLLECTION_CHANGED),
+            StoreError::PermissionRequired => f.write_str(PERMISSION_REQUIRED),
+            StoreError::Stale => f.write_str(STALE),
         }
     }
 }
+
+const PERMISSION_REQUIRED: &str = "vaciar o apagar una cuenta con correo necesita el permiso \
+                                   store.email: destruye sus anclas de confianza S/MIME";
+
+const STALE: &str = "la operación quedó obsoleta: el ciclo de vida de la base cambió mientras se \
+                     pedía el permiso; volvé a consultar el estado y reintentá";
 
 const COLLECTION_CHANGED: &str = "la colección del llavero no es en la que se guardó la clave \
                                   de esta base; no se rehace hasta que vuelva, o hasta vaciarla";
@@ -152,6 +174,8 @@ impl StoreError {
             StoreError::Settings(_) => "no se pudo leer lo decidido por cuenta (stores.json)",
             StoreError::UnknownAccount(_) => "la cuenta no tiene almacén",
             StoreError::CollectionChanged => COLLECTION_CHANGED,
+            StoreError::PermissionRequired => PERMISSION_REQUIRED,
+            StoreError::Stale => STALE,
         }
     }
 }

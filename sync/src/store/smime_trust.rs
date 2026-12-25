@@ -53,6 +53,20 @@ impl Store {
         rows.collect()
     }
 
+    /// ¿Hay al menos un ancla? Barato: no trae ningún certificado, sólo pregunta
+    /// si existe una fila. Lo usa el gate de borrado de `vasak-accounts#198` para
+    /// decidir, bajo la cerradura del almacén, si un reset sin `store.email`
+    /// destruiría configuración de confianza S/MIME.
+    pub fn has_smime_trust_anchors(&self) -> rusqlite::Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM smime_trust_anchors)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|exists| exists != 0)
+    }
+
     /// Agrega un certificado ancla a partir de su DER. Lo parsea para derivar el
     /// `Subject`, el `SubjectPublicKeyInfo` y la huella SHA-256; si no parsea,
     /// [`StoreError::InvalidArgument`]. Devuelve `true` si se insertó y `false`

@@ -640,8 +640,15 @@ impl<K: KeySource> StoreApi<K> {
     /// Enciende o apaga la base de una cuenta. Apagarla la borra: la clave del
     /// llavero primero, después los archivos.
     ///
+    /// **Apagar una cuenta con correo pide el permiso `store.email` de quien
+    /// llama** (ver [`Self::authorize_store_reset`]): borrar la base se lleva las
+    /// anclas de confianza S/MIME, que gobiernan qué firma es «válida»
+    /// (`vasak-accounts#198`). Encender no pide ese permiso: crea una base vacía
+    /// nueva, sin anclas que perder.
+    ///
     /// Sólo para una cuenta del último `ListAccounts` bueno; con otra —o antes
-    /// del primero— contesta `InvalidArgs`. Con el límite por llamante.
+    /// del primero— contesta `InvalidArgs`. Con el límite por llamante, y sin
+    /// permiso `AccessDenied` sin tocar la base.
     async fn set_store_enabled(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -655,9 +662,43 @@ impl<K: KeySource> StoreApi<K> {
             ControlAction::Disable
         };
         self.admit_control(&header, &account_id, action).await?;
-        let result = self.manager.set_enabled(&account_id, enabled).await;
+        // El ciclo de vida de la cuenta, capturado antes de la espera del permiso:
+        // el almacén rechaza como `Stale` si otra transición recreó o borró la base
+        // mientras se preguntaba —p. ej. un encendido que adelanta a este apagado
+        // pendiente— (`vasak-accounts#198`).
+        let epoch = self.manager.lifecycle_epoch(&account_id).await;
+        // Apagar borra la base de la cuenta y, con ella, las anclas de confianza
+        // S/MIME: pide `store.email` si la cuenta tiene correo
+        // (`vasak-accounts#198`). Encender crea una base vacía nueva, sin anclas
+        // que perder, así que no pide nada (y pasa `true`: no hay nada que
+        // revalidar bajo la cerradura).
+        let email_authorized = if enabled {
+            true
+        } else {
+            self.authorize_store_reset(&header, &account_id).await?
+        };
+        let mut result = self
+            .manager
+            .set_enabled(&account_id, enabled, email_authorized, Some(epoch))
+            .await;
+        // Igual que en `ClearStore`: una cuenta sin área de correo con anclas
+        // inertes necesita `store.email` para apagarse; se pide y se reintenta
+        // autorizado (`vasak-accounts#198`).
+        if !email_authorized && matches!(result, Err(StoreError::PermissionRequired)) {
+            let name = self
+                .manager
+                .account_display_name(&account_id)
+                .await
+                .unwrap_or_default();
+            let retry_epoch = self.manager.lifecycle_epoch(&account_id).await;
+            self.authorize(&header, EMAIL_RESOURCE, &name).await?;
+            result = self
+                .manager
+                .set_enabled(&account_id, enabled, true, Some(retry_epoch))
+                .await;
+        }
         let _ = Self::status_changed(&emitter).await;
-        result.map_err(to_fdo)
+        result.map_err(reset_error)
     }
 
     /// El `authserv-id` de **confianza** de una cuenta: el que estampa su
@@ -835,8 +876,13 @@ impl<K: KeySource> StoreApi<K> {
     /// hay cómo. Sale un `Changed` por área encendida: lo que alguien tenía
     /// leído ya no está.
     ///
+    /// **En una cuenta con correo pide el permiso `store.email` de quien llama**
+    /// (ver [`Self::authorize_store_reset`]): rehacer la base vacía se lleva las
+    /// anclas de confianza S/MIME, que no vuelven con el resync y gobiernan qué
+    /// firma es «válida» (`vasak-accounts#198`).
+    ///
     /// Sólo para una cuenta del último `ListAccounts` bueno. Con el límite por
-    /// llamante.
+    /// llamante, y sin permiso `AccessDenied` sin tocar la base.
     async fn clear_store(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -845,7 +891,37 @@ impl<K: KeySource> StoreApi<K> {
     ) -> zbus::fdo::Result<()> {
         self.admit_control(&header, &account_id, ControlAction::Clear)
             .await?;
-        let result = self.manager.clear(&account_id).await;
+        // El ciclo de vida de la cuenta, capturado **antes** de la espera del
+        // permiso: el almacén lo revalida bajo su cerradura y rechaza el vaciado
+        // como `Stale` si otra transición recreó o borró la base mientras se
+        // preguntaba (`vasak-accounts#198`).
+        let epoch = self.manager.lifecycle_epoch(&account_id).await;
+        // Vaciar rehace la base vacía y, con ella, borra las anclas de confianza
+        // S/MIME: pide `store.email` si la cuenta tiene correo
+        // (`vasak-accounts#198`). El almacén revalida ese «sin correo» bajo su
+        // cerradura antes de borrar nada.
+        let email_authorized = self.authorize_store_reset(&header, &account_id).await?;
+        let mut result = self
+            .manager
+            .clear(&account_id, email_authorized, Some(epoch))
+            .await;
+        // Una cuenta sin área de correo pero con anclas inertes en su base abierta:
+        // no se pidió `store.email` arriba, pero el almacén lo exige. Se pide ahora
+        // —sin encender el correo—, se recaptura el ciclo de vida antes de la
+        // espera, y se reintenta autorizado (`vasak-accounts#198`).
+        if !email_authorized && matches!(result, Err(StoreError::PermissionRequired)) {
+            let name = self
+                .manager
+                .account_display_name(&account_id)
+                .await
+                .unwrap_or_default();
+            let retry_epoch = self.manager.lifecycle_epoch(&account_id).await;
+            self.authorize(&header, EMAIL_RESOURCE, &name).await?;
+            result = self
+                .manager
+                .clear(&account_id, true, Some(retry_epoch))
+                .await;
+        }
         if result.is_ok() {
             self.manager.announce_cleared(&account_id).await;
             for area in SYNCED_AREAS {
@@ -856,7 +932,7 @@ impl<K: KeySource> StoreApi<K> {
             }
         }
         let _ = Self::status_changed(&emitter).await;
-        result.map_err(to_fdo)
+        result.map_err(reset_error)
     }
 
     /// Pide que la base de una cuenta se ponga al día. Lo llama una aplicación
@@ -2187,6 +2263,69 @@ impl<K: KeySource> StoreApi<K> {
         Ok(())
     }
 
+    /// El permiso `store.email` de quien llama antes de un reset que **destruye
+    /// las anclas de confianza S/MIME** de una cuenta: `ClearStore` y
+    /// `SetStoreEnabled(false)` rehacen la base por-cuenta vacía, y con ella se
+    /// pierde la tabla de anclas (`vasak-accounts#198`, sale de `vasak-mail#100`).
+    ///
+    /// Esas anclas gobiernan qué firma se cree «válida»; borrarlas no puede pedir
+    /// menos que cambiarlas (`Add`/`RemoveSmimeTrustAnchor` y `SetTrustedAuthservId`
+    /// ya piden `store.email`). Sin este gate cualquier proceso del bus de sesión
+    /// las borraba pasando sólo `admit_control` (cuenta + límite). La dirección es
+    /// fail-safe —perder anclas sólo **reduce** la confianza, nunca fabrica un
+    /// `valid` falso—, pero es pérdida de configuración no recuperable por resync,
+    /// así que se protege con el mismo permiso que leer el correo.
+    ///
+    /// **Una cuenta sin área de correo no tiene anclas que proteger** (sólo se
+    /// agregan a cuentas con correo, ver [`Self::add_smime_trust_anchor`]): no se
+    /// pide permiso, para no romper el reset de una cuenta de sólo contactos o
+    /// calendario. La cuenta ya se validó en `admit_control`, así que un
+    /// `area_account(EMAIL_AREA)` que falla es «conocida y sin correo», no un
+    /// argumento inválido; cualquier otro error del almacén falla cerrado.
+    ///
+    /// Una cuenta que **pierde** el área de correo pero conserva su base (el
+    /// usuario reconfigura y deja sólo contactos o calendario) puede guardar
+    /// anclas inertes en disco. Para que un reset no las borre sin permiso,
+    /// `clear`/`set_enabled` no se quedan con el área: bajo su cerradura miran la
+    /// base abierta y, si confirman anclas, exigen `store.email` igual. El borde
+    /// que queda —con **cualquier base no abierta** (llavero bloqueado, error al
+    /// abrirla, colección cambiada), donde no se pueden confirmar anclas; el
+    /// llavero bloqueado es un caso— se asume y se documenta en
+    /// `StoreManager::reset_destroys_confirmed_anchors`: fail-safe, no explotable
+    /// por quien llama.
+    ///
+    /// Fail-closed: se llama **después** de `admit_control` —igual que el permiso
+    /// de área en `RequestSync`—, y un error del servicio de permisos cuenta como
+    /// negado (ver [`Self::authorize`]). Se pide **sin encender el área** (no es
+    /// una orden de bajar correo), por eso `authorize` directo.
+    ///
+    /// Devuelve si el permiso `store.email` se concedió (`true`) o si se salteó
+    /// por no tener correo (`false`). Ese valor viaja a `clear`/`set_enabled`,
+    /// que **revalidan bajo la cerradura del almacén**: la decisión «sin correo»
+    /// se toma acá, afuera de esa cerradura, así que entre este chequeo y el
+    /// borrado un `ListAccounts` podría sumarle correo a la cuenta; con `false`,
+    /// el almacén rechaza el reset si la cuenta ya tiene correo
+    /// (`StoreError::PermissionRequired` → `AccessDenied`).
+    async fn authorize_store_reset(
+        &self,
+        header: &Header<'_>,
+        account_id: &str,
+    ) -> zbus::fdo::Result<bool> {
+        match self.manager.area_account(EMAIL_AREA, account_id).await {
+            Ok(account) => {
+                self.authorize(header, EMAIL_RESOURCE, &account.display_name)
+                    .await?;
+                Ok(true)
+            }
+            // Conocida (ya pasó `admit_control`) y sin área de correo: no hay
+            // anclas S/MIME que un reset pueda destruir. El almacén revalida.
+            Err(StoreError::UnknownAccount(_) | StoreError::InvalidAccountId(_)) => Ok(false),
+            // Cualquier otro error del almacén: no se pudo descartar que haya
+            // anclas, así que falla cerrado.
+            Err(other) => Err(to_fdo(other)),
+        }
+    }
+
     /// Le pide una vuelta ya a la sincronización de un área.
     fn ask_for_sync(&self, area: &str, account_id: &str) {
         let queue = match area {
@@ -3073,6 +3212,18 @@ fn to_fdo(error: StoreError) -> zbus::fdo::Error {
             tracing::warn!("un comando del almacén falló: {other}");
             zbus::fdo::Error::Failed(other.public_detail().into())
         }
+    }
+}
+
+/// El error de un reset (`ClearStore`, `SetStoreEnabled`): como [`to_fdo`], pero
+/// `PermissionRequired` —el almacén revalidó bajo su cerradura que la cuenta
+/// tiene correo y el reset no traía `store.email`— es `AccessDenied`, el mismo
+/// que habría dado `authorize_store_reset` si el correo hubiera estado al pedir
+/// el permiso (`vasak-accounts#198`).
+fn reset_error(error: StoreError) -> zbus::fdo::Error {
+    match error {
+        StoreError::PermissionRequired => denied(EMAIL_RESOURCE),
+        other => to_fdo(other),
     }
 }
 
@@ -5014,6 +5165,390 @@ mod tests {
         assert_eq!(error_name(&removed), ACCESS_DENIED);
         // Listar no está gateado, y no quedó nada guardado.
         assert!(anchors_on_bus(&client).await.is_empty());
+    }
+
+    const SMIME_CA: &[u8] = include_bytes!("../tests/fixtures/smime/trust/ca.der");
+
+    /// Una cuenta con un ancla S/MIME sembrada **directo por el manager** (no por
+    /// el bus), para que el permiso de `store.email` no quede en el caché de 30 s
+    /// por haber agregado el ancla con la llamada gateada.
+    async fn api_with_anchor(label: &str, accounts: Vec<broker::Account>, answer: Answer) -> Api {
+        let api = Api::new(label, accounts, answer).await;
+        assert!(api
+            .manager
+            .add_smime_trust_anchor("cuenta", SMIME_CA)
+            .await
+            .unwrap());
+        api
+    }
+
+    /// Una cuenta de sólo contactos: sin área de correo, y por lo tanto sin anclas.
+    fn contacts_only(id: &str) -> broker::Account {
+        let mut account = account(id, false);
+        account.capabilities = vec!["contacts".into()];
+        account
+    }
+
+    /// **Vaciar la base se lleva las anclas de confianza S/MIME**, así que pide
+    /// `store.email` igual que `AddSmimeTrustAnchor` (`vasak-accounts#198`). Sin el
+    /// permiso: `AccessDenied`, y **el ancla sobrevive** (la base no se rehízo).
+    #[tokio::test]
+    async fn sin_store_email_vaciar_la_base_no_borra_las_anclas_smime() {
+        let mut api = api_with_anchor(
+            "api-vaciar-neg",
+            vec![account("cuenta", false)],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+
+        let result = call_unit(&client, "ClearStore", &("cuenta",)).await;
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(
+            anchors_on_bus(&client).await.len(),
+            1,
+            "el ancla tenía que sobrevivir a un ClearStore negado"
+        );
+    }
+
+    /// Lo mismo para apagar: `SetStoreEnabled(false)` borra la base y las anclas.
+    /// Sin `store.email`: `AccessDenied`, el ancla sobrevive y la cuenta sigue
+    /// encendida, con su clave en el llavero.
+    #[tokio::test]
+    async fn sin_store_email_apagar_la_cuenta_no_borra_las_anclas_smime() {
+        let mut api = api_with_anchor(
+            "api-apagar-neg",
+            vec![account("cuenta", false)],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+
+        let result = call_unit(&client, "SetStoreEnabled", &("cuenta", false)).await;
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(
+            anchors_on_bus(&client).await.len(),
+            1,
+            "el ancla tenía que sobrevivir a un apagado negado"
+        );
+        assert_ne!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert!(
+            !api.keys.state().keys.is_empty(),
+            "la clave del llavero no se podía borrar"
+        );
+    }
+
+    /// Fail-closed: con el servicio de permisos roto para `store.email`, vaciar y
+    /// apagar contestan `AccessDenied` y el ancla sobrevive.
+    #[tokio::test]
+    async fn con_el_servicio_de_permisos_roto_vaciar_y_apagar_fallan_cerrado() {
+        let mut api = api_with_anchor(
+            "api-reset-roto",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        api.access.permissions.set_for(EMAIL_RESOURCE, Answer::Fail);
+        let (client, _service) = api.client(":1.7").await;
+
+        assert_eq!(
+            error_name(&call_unit(&client, "ClearStore", &("cuenta",)).await),
+            ACCESS_DENIED
+        );
+        assert_eq!(
+            error_name(&call_unit(&client, "SetStoreEnabled", &("cuenta", false)).await),
+            ACCESS_DENIED
+        );
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+        assert_ne!(status(&client).await["accounts"][0]["state"], "disabled");
+    }
+
+    /// Con `store.email` concedido, vaciar procede: la base se rehace vacía y las
+    /// anclas se van (es lo que se pide al vaciar).
+    #[tokio::test]
+    async fn con_store_email_vaciar_la_base_procede_y_rehace_las_anclas() {
+        let mut api = api_with_anchor(
+            "api-vaciar-ok",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(anchors_on_bus(&client).await.len(), 1);
+
+        call_unit(&client, "ClearStore", &("cuenta",))
+            .await
+            .unwrap();
+        assert!(anchors_on_bus(&client).await.is_empty());
+    }
+
+    /// Con `store.email` concedido, apagar procede: la cuenta queda deshabilitada
+    /// y la clave del llavero se borra.
+    #[tokio::test]
+    async fn con_store_email_apagar_la_cuenta_procede() {
+        let mut api = api_with_anchor(
+            "api-apagar-ok",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        call_unit(&client, "SetStoreEnabled", &("cuenta", false))
+            .await
+            .unwrap();
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert!(api.keys.state().keys.is_empty());
+    }
+
+    /// Espera, sin dormir a ciegas, a que el servicio de permisos falso haya
+    /// recibido al menos `calls` preguntas: la persona ya tiene el diálogo abierto.
+    async fn wait_for_prompts(api: &Api, calls: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.access.permissions.calls() < calls {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("la pregunta de permiso no llegó");
+    }
+
+    /// **Doble `ClearStore` (`vasak-accounts#198`).** Dos `ClearStore` del mismo
+    /// llamante comparten el mismo diálogo de `store.email`; mientras la persona lo
+    /// mira vence el piso de 10 s y entra el segundo. Con un solo «sí» los dos
+    /// salían del diálogo a la vez y los dos vaciaban: el segundo se llevaba la base
+    /// de reemplazo que el primero había recreado. Tiene que vaciar **uno solo**; el
+    /// otro contesta error (el ciclo de vida de la cuenta ya cambió) y no encola
+    /// una segunda vuelta.
+    #[tokio::test]
+    async fn dos_vaciados_que_esperan_el_mismo_permiso_vacian_una_sola_vez() {
+        let mut api = Api::new(
+            "api-doble-vaciar",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        api.access.permissions.0.lock().unwrap().gate = Some(Arc::clone(&gate));
+
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { call_unit(&client, "ClearStore", &("cuenta",)).await }
+        });
+        wait_for_prompts(&api, 1).await;
+        // La persona sigue mirando el diálogo y vence el piso de la cuenta.
+        api.access
+            .clock
+            .advance(access::ACCOUNT_FLOOR + Duration::from_secs(1));
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move { call_unit(&client, "ClearStore", &("cuenta",)).await }
+        });
+        // Barrera: el segundo ya capturó su epoch y se sumó al mismo diálogo en
+        // vuelo (dos esperando la misma pregunta). Sin dormir a ciegas.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.access.access.waiters_in_flight(":1.7", EMAIL_RESOURCE) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("el segundo vaciado no se sumó al diálogo en vuelo");
+        assert_eq!(api.access.permissions.calls(), 1, "una sola pregunta");
+        gate.add_permits(100);
+
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        let oks = [&first, &second].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(
+            oks, 1,
+            "tenía que vaciar uno solo: primero {first:?}, segundo {second:?}"
+        );
+        let failed = if first.is_err() { &first } else { &second };
+        assert_eq!(
+            error_name(failed),
+            "org.freedesktop.DBus.Error.Failed",
+            "el vaciado tardío es un error, no un `AccessDenied`"
+        );
+        // Una sola vuelta encolada: la del vaciado que sí ocurrió.
+        let mut rounds = 0;
+        while api.pending.try_recv().is_ok() {
+            rounds += 1;
+        }
+        assert!(rounds <= 1, "se encolaron {rounds} vueltas");
+    }
+
+    /// **Apagado tardío (`vasak-accounts#198`).** Un `SetStoreEnabled(false)` queda
+    /// esperando el permiso; mientras, otro llamante enciende la cuenta (recrea la
+    /// base). Cuando la persona dice «sí», el apagado ya no es lo que se pidió sobre
+    /// esa base: tiene que fallar sin tocar nada, no vaciar la base recién creada ni
+    /// guardar `enabled=false`.
+    #[tokio::test]
+    async fn un_apagado_que_espera_el_permiso_no_borra_la_base_que_un_encendido_recreo() {
+        let mut api = Api::new(
+            "api-apagado-tardio",
+            vec![account("cuenta", false)],
+            Answer::Allow,
+        )
+        .await;
+        let (late, _s1) = api.client(":1.7").await;
+        let (other, _s2) = api.client(":1.8").await;
+        assert!(api.settings().is_enabled("cuenta"));
+        assert_ne!(status(&other).await["accounts"][0]["state"], "disabled");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        api.access.permissions.0.lock().unwrap().gate = Some(Arc::clone(&gate));
+
+        let disable = tokio::spawn({
+            let late = late.clone();
+            async move { call_unit(&late, "SetStoreEnabled", &("cuenta", false)).await }
+        });
+        wait_for_prompts(&api, 1).await;
+        // Encender no pregunta nada, así que pasa por delante del apagado.
+        call_unit(&other, "SetStoreEnabled", &("cuenta", true))
+            .await
+            .unwrap();
+        gate.add_permits(100);
+
+        let result = disable.await.unwrap();
+        assert_eq!(
+            error_name(&result),
+            "org.freedesktop.DBus.Error.Failed",
+            "el apagado tardío tenía que fallar: {result:?}"
+        );
+        assert!(
+            api.settings().is_enabled("cuenta"),
+            "no se tenía que guardar enabled=false"
+        );
+        assert_ne!(status(&other).await["accounts"][0]["state"], "disabled");
+        assert!(
+            !api.keys.state().keys.is_empty(),
+            "la clave de la base recreada no se podía borrar"
+        );
+    }
+
+    /// Una cuenta que perdió el área de correo pero conserva en su base abierta un
+    /// ancla S/MIME inerte (`vasak-accounts#198`).
+    async fn api_sin_correo_con_ancla(label: &str, answer: Answer) -> Api {
+        let api = api_with_anchor(label, vec![account("cuenta", false)], answer).await;
+        api.manager
+            .accounts_listed(
+                listing_from(&Ok(vec![contacts_only("cuenta")])),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await;
+        assert_eq!(
+            api.manager.smime_trust_anchors("cuenta").await.unwrap(),
+            vec![SMIME_CA.to_vec()],
+            "la base abierta tenía que conservar el ancla inerte"
+        );
+        api
+    }
+
+    /// `authorize_store_reset` no pide permiso (no hay área de correo), pero el
+    /// almacén exige `store.email` para borrar el ancla: el handler tiene que
+    /// pedirlo y reintentar, no contestar `AccessDenied` sin preguntar nada.
+    #[tokio::test]
+    async fn vaciar_una_cuenta_sin_correo_con_ancla_inerte_pide_store_email_y_procede() {
+        let mut api = api_sin_correo_con_ancla("api-ancla-vaciar", Answer::Allow).await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(&client, "ClearStore", &("cuenta",)).await;
+
+        assert!(result.is_ok(), "tenía que proceder: {result:?}");
+        assert_eq!(api.access.permissions.calls(), 1, "un solo diálogo");
+        assert_eq!(
+            api.access.permissions.0.lock().unwrap().asked[0].2,
+            EMAIL_RESOURCE
+        );
+        assert!(
+            api.manager
+                .smime_trust_anchors("cuenta")
+                .await
+                .unwrap()
+                .is_empty(),
+            "la base se rehízo vacía y el ancla se fue"
+        );
+    }
+
+    #[tokio::test]
+    async fn apagar_una_cuenta_sin_correo_con_ancla_inerte_pide_store_email_y_procede() {
+        let mut api = api_sin_correo_con_ancla("api-ancla-apagar", Answer::Allow).await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(&client, "SetStoreEnabled", &("cuenta", false)).await;
+
+        assert!(result.is_ok(), "tenía que proceder: {result:?}");
+        assert_eq!(api.access.permissions.calls(), 1, "un solo diálogo");
+        assert_eq!(
+            api.access.permissions.0.lock().unwrap().asked[0].2,
+            EMAIL_RESOURCE
+        );
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert!(!api.settings().is_enabled("cuenta"));
+    }
+
+    /// El mismo caso con el permiso negado: pregunta una vez, `AccessDenied`, y el
+    /// ancla sobrevive.
+    #[tokio::test]
+    async fn sin_store_email_una_cuenta_sin_correo_con_ancla_inerte_no_se_vacia() {
+        let mut api = api_sin_correo_con_ancla("api-ancla-negado", Answer::Deny).await;
+        let (client, _service) = api.client(":1.7").await;
+
+        let result = call_unit(&client, "ClearStore", &("cuenta",)).await;
+
+        assert_eq!(error_name(&result), ACCESS_DENIED);
+        assert_eq!(api.access.permissions.calls(), 1);
+        assert_eq!(
+            api.manager.smime_trust_anchors("cuenta").await.unwrap(),
+            vec![SMIME_CA.to_vec()]
+        );
+    }
+
+    /// Encender **no** pide `store.email`: crea una base vacía nueva, sin anclas
+    /// que perder. Guarda de no-regresión: con el permiso negado, encender anda.
+    #[tokio::test]
+    async fn encender_la_cuenta_no_pide_store_email() {
+        let mut api = Api::new("api-encender", vec![account("cuenta", false)], Answer::Deny).await;
+        api.manager
+            .set_enabled("cuenta", false, true, None)
+            .await
+            .unwrap();
+        let (client, _service) = api.client(":1.7").await;
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+
+        call_unit(&client, "SetStoreEnabled", &("cuenta", true))
+            .await
+            .unwrap();
+        assert_ne!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert_eq!(
+            api.access.permissions.calls(),
+            0,
+            "encender no tenía que preguntar ningún permiso"
+        );
+    }
+
+    /// Una cuenta sin área de correo no tiene anclas que proteger: vaciar y apagar
+    /// proceden aunque `store.email` esté negado (y ni se pregunta).
+    #[tokio::test]
+    async fn una_cuenta_sin_correo_vacia_y_apaga_sin_pedir_store_email() {
+        let mut api = Api::new(
+            "api-sin-correo",
+            vec![contacts_only("cuenta")],
+            Answer::Deny,
+        )
+        .await;
+        let (client, _service) = api.client(":1.7").await;
+
+        call_unit(&client, "ClearStore", &("cuenta",))
+            .await
+            .unwrap();
+        api.access.clock.advance(access::ACCOUNT_FLOOR);
+        call_unit(&client, "SetStoreEnabled", &("cuenta", false))
+            .await
+            .unwrap();
+        assert_eq!(status(&client).await["accounts"][0]["state"], "disabled");
+        assert_eq!(api.access.permissions.calls(), 0);
     }
 
     /// Una cuenta con barra o que no está: `InvalidArgs`. Un DER que no es un
