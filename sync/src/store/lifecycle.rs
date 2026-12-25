@@ -5114,6 +5114,29 @@ mod tests {
         assert!(!g.settings().is_enabled("cuenta"));
     }
 
+    /// Base **abierta** cuya consulta de anclas falla (la tabla desapareció por
+    /// debajo de la conexión abierta): no se pudo descartar que haya anclas, así
+    /// que se falla cerrado y se exige `store.email`. Se rompe la tabla desde una
+    /// segunda conexión sobre la misma base en disco, con la clave del fixture.
+    #[tokio::test]
+    async fn vaciar_una_cuenta_sin_correo_con_la_consulta_de_anclas_rota_falla_cerrado() {
+        let f = listed_with("ancla-consulta-rota", &["contacts", "calendar"]).await;
+        let key = f.key("cuenta").expect("la cuenta tiene clave");
+        let connection = super::super::open_connection(&f.paths("cuenta").db_to_open().unwrap())
+            .expect("abre la misma base en disco");
+        super::super::apply_key(&connection, &key).unwrap();
+        connection
+            .execute_batch("PRAGMA cipher_compatibility = 4; DROP TABLE smime_trust_anchors;")
+            .unwrap();
+        drop(connection);
+        assert_eq!(f.state("cuenta").await, StoreState::Open);
+
+        let result = f.manager.clear("cuenta", false).await;
+
+        assert!(matches!(result, Err(StoreError::PermissionRequired)));
+        assert!(f.paths("cuenta").dir.exists(), "la base no se tocó");
+    }
+
     #[tokio::test]
     async fn vaciar_una_cuenta_de_solo_contactos_sin_anclas_procede_sin_permiso() {
         let f = listed_with("sin-anclas", &["contacts", "calendar"]).await;
